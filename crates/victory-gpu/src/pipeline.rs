@@ -508,7 +508,18 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value).into_iter().collect()
+        // `rt_off`: the list of `scripts/rt_off_hashes.txt`, built in (the
+        // test kit passes values of 256 characters at most).
+        let value = if value.trim() == "rt_off" {
+            include_str!("../../../scripts/rt_off_hashes.txt").to_owned()
+        } else {
+            value
+        };
+        let hashes: std::collections::HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
+        if !hashes.is_empty() {
+            tracing::info!(hashes = hashes.len(), "draws and dispatches of these shaders are skipped (VICTORY_SKIP_PIPELINES)");
+        }
+        hashes
     });
     if hashes.is_empty() {
         return None;

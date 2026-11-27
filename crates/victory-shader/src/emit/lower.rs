@@ -90,6 +90,13 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
+/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
+/// from rorodev6's victory-nvidia-megafork.
+pub(crate) fn nan_scrub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+}
+
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not run (they count the lanes of a wave
@@ -330,6 +337,8 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
+    /// With `split_lds`: the program's own start of its LDS is stored ([`Self::lds_start`]).
+    lds_started: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -1639,6 +1648,121 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+/// The start of a console program's LDS as its own first store leaves it: (dword, value) of
+/// the plain store of constants at a constant address (`ds_write_b32`, `ds_write2_b32` of what
+/// `v_mov_b32` moved there) that stands before every other LDS access of the program. Empty
+/// without such a store.
+///
+/// The console does not clear a group's LDS: a group finds what an earlier wave left. A
+/// program that sets its LDS up in one thread (`if (thread == 0) { nearest = ~0; farthest = 0; }`
+/// behind its early-outs: the water's tiled light, `CS_TransmissionVolumetrics_Tiled`) does not
+/// set it up in a group whose thread 0 is not live (a tile whose first pixel is not water), and
+/// that group works with what was left: on the console an earlier tile's values, on a host
+/// whatever its memory held, the translation's own exchange words among it. Stored at every
+/// group's start ([`Lower::lds_start`]), the program's own values are a state the console may
+/// be in, and the one the program means: the store changes nothing where thread 0 is live.
+pub(super) fn lds_start(p: &Program) -> Vec<(u32, u32)> {
+    let lds = |i: &Inst| {
+        matches!(i.fields, Fields::Ds { gds: false, .. })
+            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+    };
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        index[b] = n;
+    }
+    let with: Vec<usize> = order.iter().copied().filter(|&b| p.blocks[b].insts.iter().any(lds)).collect();
+    let Some(&first) = with.first() else {
+        return Vec::new();
+    };
+    // before every other access: its block is the first with one and dominates the others
+    let idom = crate::ir::idoms(&p.blocks, &order, &index);
+    let after_first = |mut b: usize| loop {
+        if b == first {
+            break true;
+        }
+        if idom[b] == b || idom[b] == usize::MAX {
+            break false;
+        }
+        b = idom[b];
+    };
+    if !with.iter().all(|&b| after_first(b)) {
+        return Vec::new();
+    }
+    let Some(inst) = p.blocks[first].insts.iter().find(|i| lds(i)) else {
+        return Vec::new();
+    };
+    let Fields::Ds {
+        addr: Some(Operand::Vector { reg: addr, .. }),
+        data,
+        offset0,
+        offset1,
+        ..
+    } = &inst.fields
+    else {
+        return Vec::new();
+    };
+    // (byte offsets as [`Lower::ds`] takes them)
+    let bytes: Vec<u32> = match inst.name() {
+        "ds_write_b32" => vec![u32::from(*offset0) | u32::from(*offset1) << 8],
+        "ds_write2_b32" => vec![4 * u32::from(*offset0), 4 * u32::from(*offset1)],
+        _ => return Vec::new(),
+    };
+    // what a `v_mov_b32` of an inline constant or a literal put in the register
+    let constant = |reg: u8| -> Option<u32> {
+        let v = inst.read(Reg::V(reg))?;
+        let def = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        let Fields::Valu(valu) = &def.fields else {
+            return None;
+        };
+        if def.name() != "v_mov_b32" || valu.dpp.is_some() || valu.sdwa.is_some() {
+            return None;
+        }
+        match *valu.src.first()? {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    let Some(base) = constant(*addr) else {
+        return Vec::new();
+    };
+    if bytes.len() != data.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (byte, op) in bytes.iter().zip(data) {
+        let Operand::Vector { reg, .. } = *op else {
+            return Vec::new();
+        };
+        let (Some(value), at) = (constant(reg), base.wrapping_add(*byte)) else {
+            return Vec::new();
+        };
+        if at % 4 != 0 {
+            return Vec::new();
+        }
+        out.push((at / 4, value));
+    }
+    out
+}
+
+/// `VICTORY_LDS_START=0`: a group's LDS starts as the host's memory is, as before
+/// ([`lds_start`]).
+fn lds_start_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_START.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_START").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_start_on`], for its thread only.
+    pub(super) static TEST_LDS_START: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A select (`v_cndmask_b32`) on a mask the code holds as a number, not one it
 /// tracks as lanes (a constant bit pattern, one loaded from memory): the
 /// lowering takes this lane's bit of it, which is the console's bit only where
@@ -2174,6 +2298,7 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            lds_started: false,
             lds_meet,
             lds_since: (usize::MAX, true, true),
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -5626,6 +5751,34 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// A console wave run as two host waves, one console wave a group: every thread stores
+    /// the program's own start of its LDS ([`lds_start`]) in the entry block. The group
+    /// barrier that stands before each LDS access (`split_lds`) comes after it for every
+    /// thread, so no thread's store lands on what the program wrote since. Two stores a
+    /// thread, no barrier of its own.
+    fn lds_start(&mut self) {
+        if !self.split_lds || std::mem::replace(&mut self.lds_started, true) || !lds_start_on() {
+            return;
+        }
+        let StageIo::Cs(cs) = &self.x.native.io else {
+            return;
+        };
+        if cs.threads.iter().product::<u32>() != 64 {
+            return;
+        }
+        let own = cs.lds_bytes() / 4;
+        let e = self.s.entry;
+        let lds = self.s.lds();
+        for (dword, value) in lds_start(self.x.p) {
+            if dword >= own {
+                continue;
+            }
+            let (k, x) = (self.s.m.i32(dword), self.s.m.i32(value));
+            let ptr = self.s.m.element(e, lds, k);
+            self.s.m.store(e, ptr, x);
+        }
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -5761,6 +5914,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
+        self.lds_start();
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
@@ -6736,7 +6890,8 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC is whether S0 was chosen (S0 < S1, S0 > S1), not D != 0.
+                (self.s.m.select(c, t, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -9701,7 +9856,16 @@ impl<'a> Lower<'a> {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                let host_lane = self.mask_data == MaskData::Host && !matches!(lane, V::Const(_));
+                // The console reads lane S1[4:0] (wave32) or S1[5:0] (wave64): a select
+                // past the wave wraps.
+                let lane = if host_lane {
+                    lane
+                } else {
+                    let wm = self.s.m.i32(self.wave() - 1);
+                    self.s.m.bin(self.cur, Bin::And, lane, wm)
+                };
+                if host_lane {
                     self.s.flags |= flags::WAVE_OPS;
                 } else {
                     self.cross_lane(false)?;
@@ -9760,6 +9924,9 @@ impl<'a> Lower<'a> {
                     return Err("a lane write in a half-wave");
                 }
                 let me = self.console_lane();
+                // The lane is S1[4:0] (wave32) or S1[5:0] (wave64), as for `v_readlane_b32`.
+                let wm = self.s.m.i32(self.wave() - 1);
+                let lane = self.s.m.bin(c, Bin::And, lane, wm);
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
@@ -11942,6 +12109,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
+            for v in &mut vals {
+                *v = self.scrub_nan(*v);
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13082,6 +13253,26 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// With `VICTORY_NAN_SCRUB=1` (off by default), `f` or 0 where it is NaN
+    /// or an infinity. Used on the colours pixel shaders write and on float
+    /// image stores: a NaN that reaches the title's bloom, blur or temporal
+    /// upscaler spreads into black patches that stay in its history (black
+    /// blobs on faces and in the air on NVIDIA); an infinity through bloom
+    /// or the exposure turns the picture white. Not what the console does,
+    /// so it is a switch; part of the shader cache key.
+    fn scrub_nan(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        // |f| >= inf, unordered: true for NaN too.
+        let c = self.cur;
+        let a = self.unary(6, f);
+        let inf = self.s.m.f32(0x7f80_0000);
+        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13276,6 +13467,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`).
+        let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13294,12 +13487,19 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    // `VICTORY_NAN_SCRUB=1`: a colour a pixel shader writes is
+                    // 0 where it is NaN, so one bad value does not spread
+                    // through the title's blur and temporal passes.
+                    let f = if colour { self.scrub_nan(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),

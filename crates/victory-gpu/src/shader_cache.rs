@@ -123,6 +123,14 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // (Changes the node test of every ray query: trustno1 #82,
+            // dbe0895a, found it missing here.)
+            "VICTORY_BVH_MISS",
+            // A colour or image store with NaN as 0 (trustno1 #82, off).
+            "VICTORY_NAN_SCRUB",
+            // A group's LDS starts as the program's first store leaves it
+            // (fxceless f299fba, on; =0 off).
+            "VICTORY_LDS_START",
             "VICTORY_LDS_FEWER_MEETS",
         ] {
             bytes.extend_from_slice(name.as_bytes());

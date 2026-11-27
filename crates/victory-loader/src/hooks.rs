@@ -150,6 +150,78 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
     patches
 }
 
+/// Environment variable the app sets (`<FidelityFX quality mode>,<scale>`,
+/// e.g. `3,0.5`) when DLSS or frame generation is on: the title renders
+/// through its FidelityFX path at that scale on every console profile, and
+/// [`RENDER_SCALE_ENV`] / [`OWN_UPSCALER_ENV`] are left out.
+pub const FFX_PATH_ENV: &str = "VICTORY_FFX_PATH";
+
+/// `<mode>,<scale>` of [`FFX_PATH_ENV`].
+fn parse_ffx_path(text: &str) -> Option<(u8, f32)> {
+    let (mode, scale) = text.split_once(',')?;
+    let mode: u8 = mode.trim().parse().ok().filter(|m| *m <= 4)?;
+    let scale: f32 = scale.trim().parse().ok().filter(|s| (0.3..=1.0).contains(s))?;
+    Some((mode, scale))
+}
+
+/// The title's FidelityFX path (renderer 7, as Series S takes by itself)
+/// with the scene at `scale` of the output and `mode` noted as the
+/// FidelityFX quality mode, so that DLSS can take its upscale dispatches
+/// (`victory_hle::modules::fidelityfx`):
+/// - the renderer selection (`mov eax, 6; cmovne eax, ecx`) gives 7;
+/// - the path's render size code notes `mode` and takes its scaled branch
+///   (`mov eax, mode; mov [r14+90h], eax; jmp`);
+/// - for another scale than the stock 2/3, the scaled branch loads a literal
+///   written into the now unreached native branch's operand;
+/// - the temporal scene scale is the same scale, as the stock image pairs
+///   them.
+///
+/// From trustno1-coder/VIctory-NVIDIA `native_1440p::prepare_upscaler`
+/// (d11233a, there a patch of the file before it is mapped), which has it
+/// from DexNom/VIctory's `prepare_fsr_4k` (GPL-3.0-or-later).
+fn ffx_path_patches(mode: u8, scale: f32) -> Vec<OwnedPatch> {
+    const NATIVE_LOAD: usize = 0x28ef6a8;
+    const SCALED_LOAD: usize = 0x28ef6b2;
+    let stock = (2.0f32 / 3.0).to_le_bytes().to_vec();
+    let mut patches = vec![
+        OwnedPatch {
+            what: "FidelityFX path: renderer 7 always",
+            rva: 0x7e9421,
+            expect: vec![0xB8, 6, 0, 0, 0, 0x0F, 0x45, 0xC1],
+            new: vec![0xB8, 7, 0, 0, 0, 0x90, 0x90, 0x90],
+        },
+        OwnedPatch {
+            what: "FidelityFX path: quality mode noted, scaled branch taken",
+            rva: 0x28ef69a,
+            expect: vec![0x0F, 0xB6, 0xC0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0x84, 0xC0, 0x75, 0x0A],
+            new: vec![0xB8, mode, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xEB, 0x0A],
+        },
+    ];
+    if scale.to_le_bytes().to_vec() != stock {
+        let literal = NATIVE_LOAD + 4;
+        patches.push(OwnedPatch {
+            what: "FidelityFX path: the scale, a literal in the unreached native load",
+            rva: literal,
+            expect: vec![0x28, 0x78, 0x6D, 0x03],
+            new: scale.to_le_bytes().to_vec(),
+        });
+        let disp = (literal as i64 - (SCALED_LOAD as i64 + 8)) as i32;
+        patches.push(OwnedPatch {
+            what: "FidelityFX path: the scaled branch loads the literal",
+            rva: SCALED_LOAD + 4,
+            expect: vec![0xA2, 0xE2, 0x86, 0x03],
+            new: disp.to_le_bytes().to_vec(),
+        });
+        patches.push(OwnedPatch {
+            what: "FidelityFX path: temporal scene scale",
+            rva: 0x28f1e7e,
+            expect: stock,
+            new: scale.to_le_bytes().to_vec(),
+        });
+    }
+    patches
+}
+
 /// The scale `VICTORY_RENDER_SCALE` asks for, if valid.
 fn parse_scale(text: &str) -> Option<f32> {
     let v: f32 = text.trim().parse().ok()?;
@@ -164,7 +236,8 @@ fn parse_scale(text: &str) -> Option<f32> {
 pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
     let scale = std::env::var(RENDER_SCALE_ENV).ok();
     let own = std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0");
-    if scale.is_none() && !own {
+    let ffx_path = std::env::var(FFX_PATH_ENV).ok();
+    if scale.is_none() && !own && ffx_path.is_none() {
         return 0;
     }
     // Every image the loader maps comes here (the title's DLLs too); only
@@ -174,6 +247,31 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         return 0;
     }
     let mut applied = 0;
+    // DLSS / frame generation: the FidelityFX path at the mode's scale; the
+    // other two levers patch the same places and are left out.
+    if let Some(text) = ffx_path {
+        let Some((mode, scale)) = parse_ffx_path(&text) else {
+            tracing::warn!(text, "{FFX_PATH_ENV} wants <mode 0..4>,<scale 0.3..1>; nothing patched");
+            return 0;
+        };
+        let patches = ffx_path_patches(mode, scale);
+        // All or nothing: every place holds the stock bytes first.
+        let stock = patches.iter().all(|p| {
+            // SAFETY: inside the mapped image of this exact build.
+            unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, p.expect.len()) == p.expect.as_slice() }
+        });
+        if !stock {
+            tracing::warn!("FidelityFX path: a place does not hold the stock bytes; nothing patched, the title's own upscaling runs");
+            return 0;
+        }
+        for p in patches {
+            let p = Patch { what: p.what, rva: p.rva, expect: &p.expect, new: &p.new };
+            // SAFETY: forwarded from this function's contract.
+            applied += usize::from(unsafe { apply(base, &p) });
+        }
+        tracing::info!(mode, scale, applied, "FidelityFX path patched in (DLSS / frame generation)");
+        return applied;
+    }
     if own {
         // SAFETY: forwarded from this function's contract.
         applied += usize::from(unsafe { apply(base, &OWN_UPSCALER) });
@@ -246,6 +344,33 @@ mod tests {
         // The FSR load now reads 0.5 at 0x5fc6edc: disp from the next instruction.
         assert_eq!(p[2].new, [0xC5, 0xFA, 0x10, 0x05, 0x22, 0x78, 0x6D, 0x03]);
         assert_eq!(p[3].new, ((base + 0x28ef680) as u64).to_le_bytes());
+        assert!(p.iter().all(|p| p.new.len() == p.expect.len()));
+    }
+
+    #[test]
+    fn the_ffx_path_at_the_stock_scale_patches_two_places() {
+        assert_eq!(parse_ffx_path("1,0.6666667"), Some((1, 2.0 / 3.0)));
+        assert_eq!(parse_ffx_path("5,0.5"), None);
+        assert_eq!(parse_ffx_path("3"), None);
+        let p = ffx_path_patches(1, 2.0 / 3.0);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].new, [0xB8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
+        // The jump lands on the scaled load.
+        assert_eq!(0x28ef69a + 14 + 0x0A, 0x28ef6b2);
+        assert!(p.iter().all(|p| p.new.len() == p.expect.len()));
+    }
+
+    #[test]
+    fn the_ffx_path_at_another_scale_loads_a_literal() {
+        let p = ffx_path_patches(3, 0.5);
+        assert_eq!(p.len(), 5);
+        assert_eq!(p[1].new[1], 3);
+        assert_eq!(p[2].rva, 0x28ef6ac);
+        assert_eq!(p[2].new, 0.5f32.to_le_bytes());
+        // The scaled load (next instruction at +8) reads the literal.
+        let disp = i32::from_le_bytes(p[3].new.clone().try_into().unwrap());
+        assert_eq!((0x28ef6b2i64 + 8 + i64::from(disp)) as usize, 0x28ef6ac);
+        assert_eq!(p[4].new, 0.5f32.to_le_bytes());
         assert!(p.iter().all(|p| p.new.len() == p.expect.len()));
     }
 

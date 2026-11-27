@@ -359,6 +359,11 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With `exchange` and `ds_bpermute_b32` in a group over 32 threads: the LDS
+    /// base dword of the 64-dword-per-console-wave scratch, and the cached
+    /// `(wave_off, base)` pair for this thread's console wave in the entry block.
+    bpermute_slot: Option<u32>,
+    bpermute_base: Option<(V, V)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1830,6 +1835,23 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// Where a program's constant table starts in its code: where its
+/// instructions end, unless a load at a fixed offset reads below that (then
+/// at `lowest`, the lowest offset any load or descriptor names). The
+/// program's constants follow its instructions, and a load at a computed
+/// offset reads them, not instruction bytes.
+fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Address], lowest: u32) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    let fixed_below = addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end);
+    if fixed_below { lowest } else { lowest.max(code_end & !3) }
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1858,6 +1880,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // 64-dword-per-console-wave LDS scratch for cross-half `ds_bpermute_b32`
+        let mut bpermute_slot: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -1940,6 +1964,18 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                if group > 32
+                                    && !LOCAL_WAVES.get()
+                                    && insts().any(|i| i.name() == "ds_bpermute_b32")
+                                {
+                                    let scratch = 64 * group.div_ceil(64);
+                                    // Reserve 1 dword for `halves`'s `wave_base` counter inside
+                                    // D3D12's 32 KiB (8,192 dword) groupshared limit.
+                                    if s.lds_dwords + scratch < 8192 {
+                                        bpermute_slot = Some(s.lds_dwords);
+                                        s.lds_dwords += scratch;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2155,6 +2191,8 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            bpermute_slot,
+            bpermute_base: None,
             halves,
             partial_active: None,
             wave_base: None,
@@ -2199,22 +2237,22 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<&crate::resource::Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
-                    .map(|s| s.1)
+                    .map(|s| &s.1)
                     .chain(self.x.res.descriptors.iter().flat_map(|d| {
                         d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
+                            Source::Built { address, .. } => Some(address),
                             _ => None,
                         })
                     }))
                     .filter(|a| a.param == CODE)
-                    .map(|a| a.offset & !3)
-                    .min()
-                    .ok_or("a code table")?;
+                    .collect();
+                let lowest = addresses.iter().map(|a| a.offset & !3).min().ok_or("a code table")?;
+                let first = code_table_start(self.x.p, &addresses, lowest);
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -3012,7 +3050,23 @@ impl<'a> Lower<'a> {
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
-            Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
+            // Bits 0-5 the group's console waves, 6-11 this wave's index
+            // among them (as Mesa reads `tg_size`; fxceless #799, jasonc123456 1998bda).
+            Input::GroupInfo => {
+                let StageIo::Cs(cs) = self.x.native.io else {
+                    return Val::Missing("the thread-group info SGPR");
+                };
+                let wave: u32 = if self.x.native.wave64 { 64 } else { 32 };
+                let threads = cs.threads.iter().product::<u32>();
+                let (e, i32t) = (self.s.entry, self.s.t.i32);
+                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let w = self.s.m.i32(wave.trailing_zeros());
+                let index = self.s.m.bin(e, Bin::LShr, flat, w);
+                let six = self.s.m.i32(6);
+                let index = self.s.m.bin(e, Bin::Shl, index, six);
+                let count = self.s.m.i32(threads.div_ceil(wave) & 0x3f);
+                return Val::I32(self.s.m.bin(e, Bin::Or, index, count));
+            }
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
@@ -4809,6 +4863,23 @@ impl<'a> Lower<'a> {
         v
     }
 
+    /// `(wave_off, base)` for cross-half `ds_bpermute_b32` (made in the entry
+    /// block): `wave_off` is this console wave's first thread index (`thread & !63`)
+    /// and `base` is its 64-dword scratch start (`slot + wave_off`).
+    fn bpermute_base(&mut self, slot: u32) -> (V, V) {
+        if let Some(pair) = self.bpermute_base {
+            return pair;
+        }
+        let e = self.s.entry;
+        let thread = self.console_thread();
+        let mask = self.s.m.i32(!63);
+        let wave_off = self.s.m.bin(e, Bin::And, thread, mask);
+        let start = self.s.m.i32(slot);
+        let base = self.s.m.bin(e, Bin::Add, start, wave_off);
+        self.bpermute_base = Some((wave_off, base));
+        (wave_off, base)
+    }
+
     /// The console's decision of the branch closing IR block `b`, which the wave takes
     /// together ([`Structured::wide`]): `when` is the lane's own bit, and the branch is taken
     /// when some lane's `when` holds (`execnz`, `vccnz`, SCC of a mask operation set) or
@@ -5598,11 +5669,6 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
             let o = self.s.m.i32(offset);
@@ -5618,7 +5684,62 @@ impl<'a> Lower<'a> {
                 }
                 None => x,
             };
-            let r = self.read_lane(x, src);
+            let r = match self.exchange.as_ref().map(|e| e.1) {
+                Some(true) => {
+                    // Console wave64 in a single 32-lane host wave (`group <= 32`):
+                    // lanes 32..63 do not exist and must read 0 without passing an
+                    // out-of-bounds lane index to `WaveReadLaneAt`.
+                    let k32 = self.s.m.i32(32);
+                    let k31 = self.s.m.i32(31);
+                    let z = self.s.m.i32(0);
+                    let in_half = self.s.m.cmp(c, pred::IULT, src, k32);
+                    let lane = self.s.m.bin(c, Bin::And, src, k31);
+                    let r = self.read_lane(x, lane);
+                    self.s.m.select(c, in_half, r, z)
+                }
+                Some(false) if self.local && self.local_any => {
+                    let k31 = self.s.m.i32(31);
+                    let lane = self.s.m.bin(c, Bin::And, src, k31);
+                    self.read_lane(x, lane)
+                }
+                Some(false) if self.local => {
+                    return Err("a lane permute in a half-wave");
+                }
+                Some(false) => {
+                    // Console wave64 across two 32-lane host waves: exchange all 64
+                    // lanes through a 64-dword-per-console-wave LDS scratch buffer.
+                    if !self.all_lanes(self.cur_ir) {
+                        need(self.cur_ir);
+                        return Err("a lane permute where not every lane runs");
+                    }
+                    let Some(slot) = self.bpermute_slot else {
+                        return Err("a lane permute across two host waves (not enough LDS)");
+                    };
+                    let (wave_off, base) = self.bpermute_base(slot);
+                    let cl = self.console_lane();
+                    let dst_idx = self.s.m.bin(c, Bin::Add, base, cl);
+                    let lds = self.s.lds();
+                    let dst_ptr = self.s.m.element(c, lds, dst_idx);
+                    self.s.m.store(c, dst_ptr, x);
+                    self.group_sync(c);
+                    let src_idx = self.s.m.bin(c, Bin::Add, base, src);
+                    let src_ptr = self.s.m.element(c, lds, src_idx);
+                    let mut r = self.s.m.load(c, src_ptr);
+                    self.group_sync(c);
+                    // Partial final console wave (`group % 64 != 0`): lanes at or past
+                    // `group` never ran and left their scratch dwords uninitialised.
+                    let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+                    if !group.is_multiple_of(64) {
+                        let abs_src = self.s.m.bin(c, Bin::Add, wave_off, src);
+                        let limit = self.s.m.i32(group);
+                        let in_group = self.s.m.cmp(c, pred::IULT, abs_src, limit);
+                        let z = self.s.m.i32(0);
+                        r = self.s.m.select(c, in_group, r, z);
+                    }
+                    r
+                }
+                None => self.read_lane(x, src),
+            };
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -6556,6 +6677,20 @@ impl<'a> Lower<'a> {
                     _ => Bin::AShr,
                 };
                 (self.s.m.bin(c, op, a, b), None)
+            }
+            // Low or high halves of two dwords packed: s0's in bits 0-15.
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xffff));
+                let a = if name == "s_pack_hh_b32_b16" { self.s.m.bin(c, Bin::LShr, a, k16) } else { a };
+                let a = self.s.m.bin(c, Bin::And, a, low);
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xffff_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -13519,13 +13654,38 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A program's constant table starts after its instructions, unless a
+    /// load at a fixed offset reads below that.
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        // s_nop 0, s_endpgm, then 1,000 dwords of constants.
+        let mut words = vec![0xBF80_0000, S_ENDPGM];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| resource::Address {
+            param: resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(ir::Value(0)),
+        };
+        let (computed, fixed_after, fixed_inside) = (at(0, true), at(12, false), at(4, false));
+        // A load at a computed offset from the code's start: the table is
+        // the constants only, not the whole program.
+        assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_after], 0), 8);
+        // A load at a fixed offset inside the instructions keeps the start.
+        assert_eq!(code_table_start(&p, &[&computed, &fixed_inside], 0), 0);
+        // Loads past the instructions only: from the lowest of them.
+        assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
+    }
 
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {

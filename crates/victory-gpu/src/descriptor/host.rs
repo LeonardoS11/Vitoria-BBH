@@ -3347,7 +3347,9 @@ impl HostHeap {
             // The constant buffer's rounded size may reach past the buffer's
             // end: the view stops there, as `constant_raw_at`'s does (mgrein
             // 9849f04: a raw view past the end: device removed on an RTX 4070, 877d5b4).
-            let elements = (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32;
+            // A raw view starts on 16 bytes (D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT): off
+            // them the slot is a null view instead (mgrein 1bf702c, raw_span).
+            let elements = if offset % 16 != 0 { 0 } else { (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32 };
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3412,7 +3414,10 @@ impl HostHeap {
             // size alone.
             let make = |to| create_srv(Some(buffer), Some(&raw), to);
             let views = views.filter(|_| clamped > 0);
-            if !views.is_some_and(|(kept, at)| kept.through(scratch_views::Kind::Raw, *at, desc.SizeInBytes, twin, make)) {
+            if offset % 16 != 0 {
+                // (Off 16 bytes, as above: a null view.)
+                null_buffer_view(twin);
+            } else if !views.is_some_and(|(kept, at)| kept.through(scratch_views::Kind::Raw, *at, desc.SizeInBytes, twin, make)) {
                 make(twin);
             }
         }

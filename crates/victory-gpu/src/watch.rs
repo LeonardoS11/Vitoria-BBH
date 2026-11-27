@@ -1600,7 +1600,7 @@ impl Drop for Claims {
 /// done shared; blocks a refresh could not claim (left written); spins for
 /// claims; blocks rested longer for being hot; kernel askings left out for
 /// view memory; blocks found hot.
-static PORT6: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static PORT6: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 const P6_FAULTS: usize = 0;
 const P6_FAULT_WAIT_NS: usize = 1;
 const P6_GUARDS: usize = 2;
@@ -1609,6 +1609,8 @@ const P6_CLAIM_SPINS: usize = 4;
 const P6_RESTED_HOT: usize = 5;
 const P6_NOT_ASKED: usize = 6;
 const P6_HOT: usize = 7;
+/// Blocks opened ahead of a fault ([`guard_ahead`]).
+const P6_AHEAD: usize = 8;
 
 fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -1623,7 +1625,7 @@ pub(crate) fn port_guard_line(frames: f64) {
     tracing::info!(
         "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
          refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
-         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
+         blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1};          blocks opened ahead of a fault {:.1} (VICTORY_GUARD_AHEAD)",
         n[P6_FAULTS],
         n[P6_FAULT_WAIT_NS] / 1e6,
         n[P6_GUARDS],
@@ -1632,6 +1634,7 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_HOT],
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
+        n[P6_AHEAD],
     );
 }
 
@@ -1983,7 +1986,53 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
         }
+        drop(_claims);
+        if opened != 0 {
+            open_ahead(&g, block);
+        }
         return (opened, waited);
+    }
+}
+
+/// `VICTORY_GUARD_AHEAD=<blocks>` (renderer port #6; 0, the default: off):
+/// after a fault opened a block, the next ones up to this many are opened
+/// with it if they are guarded and a fault opened them less than 100 ms ago.
+/// The title writes its buffers front to back, a frame after a frame: each
+/// block was a fault, a wait for the guards' lock and two changes of
+/// protection (casa scene: 340 faults and 12.4 ms of protection changes a
+/// frame, on the title's threads). A block opened ahead that is not written
+/// costs a look at its bytes at the next refresh, nothing else: it is told
+/// as written.
+fn guard_ahead() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_GUARD_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(64))
+}
+
+/// Opens the blocks after `block` as [`guard_ahead`] says (the guards' lock
+/// held shared, no claim held).
+fn open_ahead(g: &Guards, block: usize) {
+    let n = guard_ahead();
+    if n == 0 {
+        return;
+    }
+    let recent = std::time::Duration::from_millis(100);
+    for next in block + 1..=block + n {
+        let warm = {
+            let opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+            opened.get(&next).is_some_and(|o| o.at.elapsed() < recent)
+        };
+        if !warm || !g.protected.contains(next) || g.aliased.contains(next) {
+            break;
+        }
+        let _claim = Claims::wait_for(&[next]);
+        if !g.protected.contains(next) || g.aliased.contains(next) {
+            break;
+        }
+        if open_given(g, next * BLOCK, next * BLOCK + 1, None) == 0 {
+            break;
+        }
+        g.opened(next);
+        port6_count(P6_AHEAD, 1);
     }
 }
 

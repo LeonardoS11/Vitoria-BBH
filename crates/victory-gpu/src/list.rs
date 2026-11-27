@@ -305,6 +305,19 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a new title list takes a host list from the pool, as one
+/// submitted does (on by default; `VICTORY_LIST_CREATE_POOL=0`: a new one,
+/// as before; avatarmanz #457).
+#[cfg(windows)]
+fn pool_on_create() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LIST_CREATE_POOL") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_CREATE_POOL").is_none_or(|v| v != "0"))
+}
+
 /// Whether pooled host lists wait closed (on by default;
 /// `VICTORY_LIST_POOL_CLOSED=0`: reset and open, as before). A list that
 /// ran was reset when it went back to the pool, closed when a submission
@@ -704,13 +717,21 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        // A list already reset after the card ran keeps its allocators and
+        // private budget: the pool is taken before a new one (#457).
+        host: if thin {
+            None
+        } else if pool_on_create() && pools() {
+            fresh_list(true)
+        } else {
+            crate::host::host().and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            })
+        },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();

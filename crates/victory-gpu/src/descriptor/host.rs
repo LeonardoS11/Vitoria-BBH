@@ -1730,16 +1730,31 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         // these out with the fast settings (THIN: 1,100-4,800 of 12,000-16,600
         // tables a frame refused, each a dropped draw). `VICTORY_DYNAMIC_SLOTS`
         // takes more of them from the title's slots kept in place (tables
-        // past those are made afresh here anyway), at most half the heap.
-        static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        return *CAPPED.get_or_init(|| {
-            let asked = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
-            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
-            if slots != DYNAMIC {
-                tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
-            }
-            slots
-        });
+        // past those are made afresh here anyway).
+        //
+        // mgrein d4b8094: unset, a title heap that does not fit with
+        // [`DYNAMIC`] more keeps only its lower 393,215 slots (606,784
+        // dynamic with the null slot at 999,999). Past slot 393,216 the
+        // title's heap is a ring of tables it writes for each draw, made
+        // afresh in the dynamic slots anyway, so host slots kept for it stood
+        // unused while 262,144 dynamic ones ran dry every frame (13,000 to
+        // 60,000 tables refused per 5 s: flicker, vegetation popping; with
+        // 606,784 none, RTX 5060 Ti). Set or not, the title keeps at least
+        // 65,536 slots (it was half the heap).
+        const CAPPED_TITLE: u32 = 393_215;
+        const LEAST_TITLE: u32 = 1 << 16;
+        static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok()));
+        let fits = count.saturating_add(DYNAMIC) <= null;
+        let default = if fits { DYNAMIC } else { null.saturating_sub(CAPPED_TITLE.min(count)) };
+        let slots = asked.unwrap_or(default).clamp(DYNAMIC, null.saturating_sub(LEAST_TITLE).max(DYNAMIC));
+        if slots != DYNAMIC {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(slots, title_in_place = null.saturating_sub(slots), "LOCAL dynamic descriptor slots on a capped view heap");
+            });
+        }
+        return slots;
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }

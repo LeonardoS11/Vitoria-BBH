@@ -1248,6 +1248,53 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A list that ran lets go of its recording and stays closed; the one
+    /// reset after that opens it, and it records and runs again.
+    #[test]
+    fn a_list_that_ran_waits_closed_and_resets_once() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let list = host.new_list().expect("a host list");
+        list.close();
+        assert!(!list.stale());
+        host.execute(&[&list]);
+        list.let_go_recording();
+        assert!(list.stale(), "its recording's memory went");
+        // Closed: a second close would fail, a reset succeeds.
+        list.reset();
+        assert!(!list.stale(), "reset: nothing recorded");
+        list.close();
+        host.execute(&[&list]);
+        list.let_go_recording();
+        list.reset();
+        list.close();
+    }
+
+    /// A list that let go of its recording and is run again without a
+    /// reset (a title list submitted twice) is left out of the submission:
+    /// the lists with it run, and so does it once it is reset.
+    #[test]
+    fn a_stale_list_runs_as_an_empty_one() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let stale = host.new_list().expect("a host list");
+        let other = host.new_list().expect("a host list");
+        stale.close();
+        other.close();
+        host.execute(&[&stale, &other]);
+        stale.let_go_recording();
+        assert!(stale.stale());
+        let before = STALE_SKIPPED.load(Ordering::Relaxed);
+        host.execute(&[&stale, &other, &stale]);
+        assert!(STALE_SKIPPED.load(Ordering::Relaxed) >= before + 2, "left out each time it is named");
+        host.execute(&[&stale]);
+        stale.reset();
+        stale.close();
+        host.execute(&[&stale, &other]);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -1427,6 +1474,12 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The list let go of what its recording uses but still holds the
+    /// recording ([`HostList::let_go_recording`]): its commands name
+    /// scratch memory, uploads and descriptor slots that serve other lists
+    /// now. Until its next reset it is run as an empty list ([`Host::submit`]
+    /// leaves it out), as the reset list that waited in the pool before was.
+    stale: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1437,6 +1490,26 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+/// How many host lists submissions left out because they held a recording
+/// whose memory went ([`HostList::stale`]).
+static STALE_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A submission left out a stale host list ([`HostList::stale`]): counted,
+/// and said once.
+fn stale_skipped() {
+    if STALE_SKIPPED.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "a title list was run again without a reset: its host list, from the pool, holds a let-go recording and runs as an empty list (VICTORY_LIST_POOL_CLOSED)"
+        );
+    }
+}
+
+/// [`STALE_SKIPPED`], for the frame account.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stale_skips() -> u64 {
+    STALE_SKIPPED.load(Ordering::Relaxed)
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4093,8 +4166,13 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     // Where each copy is in it, and the ranges seen: dispatches declare the
     // same ranges thousands of times a frame.
-    let mut places: ByCopy<usize> = ByCopy::default();
-    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
+    static PLACES: MapHint = MapHint::new();
+    static SEEN: MapHint = MapHint::new();
+    let mut places: ByCopy<usize> = PLACES.map();
+    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::with_capacity_and_hasher(
+        SEEN.room(),
+        Default::default(),
+    );
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
@@ -4110,6 +4188,8 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
     }
+    PLACES.held(places.len());
+    SEEN.held(seen.len());
     back
 }
 
@@ -4400,6 +4480,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                stale: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5920,7 +6001,7 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::default();
+        let mut batch = Batch::sized();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -5930,7 +6011,8 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            static SPANS: MapHint = MapHint::new();
+            let mut spans: ByCopy<(usize, usize)> = SPANS.map();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -5943,6 +6025,7 @@ impl Host {
                     }
                 }
             }
+            SPANS.held(spans.len());
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
@@ -5985,6 +6068,15 @@ impl Host {
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
+            if list.stale() {
+                // A title list run again without a reset, its host list a
+                // pooled one whose recording names memory other lists use
+                // now ([`HostList::stale`]): nothing to run, as for the
+                // reset list it held before.
+                firsts.push(lists.len());
+                stale_skipped();
+                continue;
+            }
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
@@ -6089,8 +6181,12 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                    // (A part of left-out lists only, [`HostList::stale`],
+                    // has nothing to send.)
+                    if to > from {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
+                    from = from.max(to);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -6148,7 +6244,10 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                // (Nothing to send if every list was left out, `HostList::stale`.)
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -6702,10 +6801,53 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.forget_recording();
+        // SAFETY: the list is not executing.
+        let reset = unsafe {
+            self.allocator
+                .Reset()
+                .and_then(|()| self.list.Reset(&self.allocator, None))
+        };
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        self.stale.store(false, Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// What [`HostList::reset`] does but for the host list's own reset: what
+    /// the list kept for its commands goes and it stays closed, as a pooled
+    /// list waits (`crate::list::recycle`), so that taking it for a
+    /// submitted title list wants no close and the title's reset after
+    /// that is the one reset of the list (mgrein d9466bd). Only after the
+    /// list's last submission finished, on a closed list.
+    pub(crate) fn let_go_recording(&self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _resetting = crate::timeline::span("letting go of a host list's recording");
+        self.forget_recording();
+        // Its commands still name what was just let go: it must not run
+        // until it is reset ([`HostList::stale`], mgrein 0b44af5).
+        self.stale.store(true, Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Whether the list holds a recording whose memory it let go of
+    /// ([`HostList::let_go_recording`]) and has not been reset since: a
+    /// pooled list left in a title's list that the title runs again
+    /// without resetting it. Such a list runs as an empty one.
+    pub(crate) fn stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
+
+    /// The bookkeeping of [`HostList::reset`] and [`HostList::let_go_recording`].
+    fn forget_recording(&self) {
+        self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
@@ -6725,17 +6867,6 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7900,6 +8031,41 @@ fn next_epoch() -> u64 {
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
 
+/// How big a table a submission makes anew was lately, so that the next one
+/// is made that big at once and does not grow (mgrein 6d8778e: each growth
+/// moves every entry, thousands of copies a world submission, 2-3% of the
+/// submitting thread). The hint is the most entries lately seen, slowly
+/// forgotten. `VICTORY_MAP_HINTS=0`: the tables start empty and grow, as
+/// before.
+struct MapHint(std::sync::atomic::AtomicUsize);
+
+impl MapHint {
+    const fn new() -> MapHint {
+        MapHint(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_HINTS").is_none_or(|v| v != "0"))
+    }
+
+    /// Entries to make room for (0 with the switch off).
+    fn room(&self) -> usize {
+        if Self::on() { self.0.load(Ordering::Relaxed) } else { 0 }
+    }
+
+    /// A table with room for what was lately held.
+    fn map<K, T, H: Default>(&self) -> std::collections::HashMap<K, T, H> {
+        std::collections::HashMap::with_capacity_and_hasher(self.room(), H::default())
+    }
+
+    /// A table of this kind held `n` entries.
+    fn held(&self, n: usize) {
+        let was = self.0.load(Ordering::Relaxed);
+        self.0.store(n.max(was - was / 32), Ordering::Relaxed);
+    }
+}
+
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys
 /// but our own.
@@ -8120,6 +8286,26 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// The most entries `index` held ([`MapHint`]).
+    most: usize,
+}
+
+/// [`MapHint`] of [`Batch`]'s `index`.
+static BATCH_INDEX: MapHint = MapHint::new();
+
+impl Batch {
+    /// A batch whose `index` has room for what one lately held.
+    fn sized() -> Batch {
+        let mut batch = Batch::default();
+        batch.index = BATCH_INDEX.map();
+        batch
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        BATCH_INDEX.held(self.most.max(self.index.len()));
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8159,7 +8345,8 @@ fn refresh_front() -> bool {
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
+    static AT: MapHint = MapHint::new();
+    let mut at: ByCopy<usize> = AT.map();
     // (Copy, from, to), in the order they come, and the part that gave it to
     // shaders last.
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -8196,6 +8383,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
             Touch::Title | Touch::Nothing => {}
         }
     }
+    AT.held(at.len());
     spans.retain(|s| s.1 < s.2);
     spans
 }
@@ -8629,7 +8817,8 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        static COPIES: MapHint = MapHint::new();
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = COPIES.map();
         let mut touches = Vec::new();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
@@ -8656,6 +8845,7 @@ impl Batch {
                 }
             }
         }
+        COPIES.held(copies.len());
         planning.next("refreshes in front: the spans");
         let spans: Vec<_> = front_spans(touches.into_iter())
             .into_iter()
@@ -8674,6 +8864,7 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -8839,6 +9030,7 @@ impl Batch {
         let textures = std::time::Instant::now();
         self.refresh_textures();
         crate::critical::refresh_part(6, textures);
+        self.most = self.most.max(self.index.len());
         self.index.clear();
         if self.refreshes.is_empty() {
             crate::critical::refresh_part(7, whole);

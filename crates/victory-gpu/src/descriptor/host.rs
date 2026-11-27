@@ -1730,16 +1730,31 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         // these out with the fast settings (THIN: 1,100-4,800 of 12,000-16,600
         // tables a frame refused, each a dropped draw). `VICTORY_DYNAMIC_SLOTS`
         // takes more of them from the title's slots kept in place (tables
-        // past those are made afresh here anyway), at most half the heap.
-        static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        return *CAPPED.get_or_init(|| {
-            let asked = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
-            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
-            if slots != DYNAMIC {
-                tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
-            }
-            slots
-        });
+        // past those are made afresh here anyway).
+        //
+        // mgrein d4b8094: unset, a title heap that does not fit with
+        // [`DYNAMIC`] more keeps only its lower 393,215 slots (606,784
+        // dynamic with the null slot at 999,999). Past slot 393,216 the
+        // title's heap is a ring of tables it writes for each draw, made
+        // afresh in the dynamic slots anyway, so host slots kept for it stood
+        // unused while 262,144 dynamic ones ran dry every frame (13,000 to
+        // 60,000 tables refused per 5 s: flicker, vegetation popping; with
+        // 606,784 none, RTX 5060 Ti). Set or not, the title keeps at least
+        // 65,536 slots (it was half the heap).
+        const CAPPED_TITLE: u32 = 393_215;
+        const LEAST_TITLE: u32 = 1 << 16;
+        static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok()));
+        let fits = count.saturating_add(DYNAMIC) <= null;
+        let default = if fits { DYNAMIC } else { null.saturating_sub(CAPPED_TITLE.min(count)) };
+        let slots = asked.unwrap_or(default).clamp(DYNAMIC, null.saturating_sub(LEAST_TITLE).max(DYNAMIC));
+        if slots != DYNAMIC {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(slots, title_in_place = null.saturating_sub(slots), "LOCAL dynamic descriptor slots on a capped view heap");
+            });
+        }
+        return slots;
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
@@ -3010,7 +3025,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
     }
@@ -3068,6 +3083,21 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_with(index, resource.as_ref().map(windows::core::Interface::as_raw), || resource);
+    }
+
+    /// [`HostHeap::keep`] of a resource the caller holds: taken only if the
+    /// slot held another (mgrein f9bcd8a: most writes of a slot view what it
+    /// viewed, and each reference taken and given back is a pair of the
+    /// driver's interlocked counts on a resource every translating thread
+    /// names).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        self.keep_with(index, resource.map(windows::core::Interface::as_raw), || resource.cloned());
+    }
+
+    /// Slot `index` now views the resource whose raw pointer is `raw`;
+    /// `resource` gives the reference to hold, called only if that changed.
+    fn keep_with(&self, index: u32, raw: Option<*mut std::ffi::c_void>, resource: impl FnOnce() -> Option<ID3D12Resource>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3075,10 +3105,10 @@ impl HostHeap {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map(Interface::as_raw) == raw {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            std::mem::replace(&mut *slot, resource())
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3120,7 +3150,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3163,7 +3193,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3255,7 +3285,7 @@ impl HostHeap {
             }
             self.put(index);
             self.twin_made(index, false);
-            self.keep(index, holds.then(|| buffer.clone()));
+            self.keep_ref(index, holds.then_some(buffer));
             return;
         }
         // SAFETY: a slot of our heap; the memory is the caller's.
@@ -3292,7 +3322,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3357,7 +3387,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
             self.put(index);
             self.twin_made(index, false);
-            self.keep(index, Some(buffer.clone()));
+            self.keep_ref(index, Some(buffer));
             return true;
         }
         unsafe {
@@ -3366,7 +3396,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 

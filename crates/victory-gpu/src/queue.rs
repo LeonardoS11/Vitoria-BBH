@@ -1193,6 +1193,14 @@ const PAGE: u64 = 64 << 10;
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
+/// Whether [`copy_page_mappings`] runs the queues' lines first (on by
+/// default; `VICTORY_REMAP_SYNC=0`: off).
+#[cfg(windows)]
+fn remap_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_none_or(|v| v != "0"))
+}
+
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1208,6 +1216,16 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // The console maps the pages behind the work the title sent before it:
+    // what the queues' lines hold and is free to run runs first, from this
+    // thread. Without it the host device was lost at the open world's entry
+    // (removal reason: hung) in 34 of 115 entries, with it in none of 28
+    // (Steenax6 9e7edae, df2c40c; ~10 ms a frame in the first 15 s of the
+    // world). `VICTORY_REMAP_SYNC=0`: not, as before.
+    #[cfg(windows)]
+    if remap_sync() {
+        before_sync();
+    }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }

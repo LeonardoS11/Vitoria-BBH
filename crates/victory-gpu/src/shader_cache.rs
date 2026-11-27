@@ -131,6 +131,8 @@ fn build() -> [u8; 32] {
             // A group's LDS starts as the program's first store leaves it
             // (fxceless f299fba, on; =0 off).
             "VICTORY_LDS_START",
+            // The water light's tile lists a slot a lane (fxceless cd93552).
+            "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_LDS_FEWER_MEETS",
         ] {
             bytes.extend_from_slice(name.as_bytes());

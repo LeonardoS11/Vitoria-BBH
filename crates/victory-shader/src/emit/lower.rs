@@ -431,6 +431,8 @@ enum MaskData {
 
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
+/// A lane test of a constant mask where host lanes are not the console's.
+pub(super) const CONSTANT_MASK: Why = "a constant lane mask";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
@@ -4683,9 +4685,16 @@ impl<'a> Lower<'a> {
                 self.pending_masks.push((v, b, i));
                 Ok(v)
             }
-            // shortcut: "some lane of the quad is set" is taken as true: the
-            // lanes it adds only feed derivatives, and exports keep their own
-            // masks. Wrong if such a section had a side effect.
+            // Some lane of the quad has the mask: made where the mask is written
+            // (`pixel_quad_mask`), the `s_wqm` or the live lanes it reads.
+            Atom::Quad(v) if self.s.pixel => self.lane_bits.get(&v).copied().ok_or_else(|| {
+                self.lane_fail
+                    .get(&v)
+                    .copied()
+                    .unwrap_or("a pixel whole-quad mask without its defining instruction")
+            }),
+            // shortcut: outside pixel programs "some lane of the quad is set" is
+            // taken as true.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
@@ -4709,7 +4718,7 @@ impl<'a> Lower<'a> {
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
             Atom::Opaque(_) => Err("an opaque lane mask"),
-            Atom::Constant(_) => Err("a constant lane mask"),
+            Atom::Constant(_) => Err(CONSTANT_MASK),
         }
     }
 
@@ -5457,6 +5466,39 @@ impl<'a> Lower<'a> {
         r.unwrap_or(x)
     }
 
+    /// Whether some lane of this lane's quad has `input` (a pixel program's whole-quad mode):
+    /// the lane's bit, or'ed with its neighbours' across x and then across y.
+    fn pixel_quad_mask(&mut self, input: Bool) -> Result<V, Why> {
+        let c = self.cur;
+        let on = self.boolean(input, c)?;
+        if input == Bool::TRUE || input == Bool::FALSE {
+            return Ok(on);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::ZExt, on, i32t);
+        let mut any = bits;
+        // QuadReadAcrossX (0), then Y (1).
+        for kind in 0..2 {
+            let kind = self.s.m.i8(kind);
+            let other = self
+                .s
+                .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[any, kind]);
+            any = self.s.m.bin(c, Bin::Or, any, other);
+        }
+        let zero = self.s.m.i32(0);
+        Ok(self.s.m.cmp(c, pred::NE, any, zero))
+    }
+
+    /// `x` of lane `src` of this lane's quad: by `lanes` when every quad takes the same
+    /// pattern, else lane by lane ([`Self::quad_pick`]).
+    fn quad_from(&mut self, x: V, src: V, lanes: Option<[u8; 4]>) -> V {
+        match lanes {
+            Some(lanes) => self.quad_read(x, lanes),
+            None => self.quad_pick(x, src),
+        }
+    }
+
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
     /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
     /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
@@ -5612,6 +5654,14 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3].map(|i| (offset >> (2 * i) & 3) as u8)
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
+                };
+                // A source lane outside EXEC gives 0: each lane offers 0 where it is not in it.
+                let x = match guard {
+                    Some(on) => {
+                        let zero = k(self, 0);
+                        self.s.m.select(c, on, x, zero)
+                    }
+                    None => x,
                 };
                 self.quad_read(x, lanes)
             } else {
@@ -6207,6 +6257,21 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
+        // A mask whose quads a pixel program's whole-quad mode takes (`Atom::Quad`): which
+        // quads have a lane of it, here where it is written.
+        if self.s.pixel
+            && let Some(v) = lo
+            && let Some(&input) = self.x.st.quad_inputs.get(&v)
+        {
+            match self.pixel_quad_mask(input) {
+                Ok(m) => {
+                    self.lane_bits.insert(v, m);
+                }
+                Err(why) => {
+                    self.lane_fail.insert(v, why);
+                }
+            }
+        }
         if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
             return Err(LANE_MASK);
         }
@@ -8583,7 +8648,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -8596,8 +8661,8 @@ impl<'a> Lower<'a> {
     }
 
     /// DPP: src0 as read from another lane, and which lanes write their
-    /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    /// result (none: all). `exec`: the lanes in EXEC here (none: all).
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, exec: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -8605,9 +8670,13 @@ impl<'a> Lower<'a> {
             return Err("a DPP operand");
         };
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
-        // Quad permutations and DPP8 stay in groups the pixel layout shares.
-        let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
-        let mesh_quad = self.s.mesh.is_some() && quad;
+        // Quad permutations, and DPP8 whose every lane picks one of its own quad, stay in
+        // groups the pixel layout shares.
+        let quad = match dpp {
+            Dpp::Row { ctrl, .. } => ctrl <= 0xFF,
+            Dpp::Lanes { sel, .. } => (0..8).all(|i| (sel >> (3 * i) ^ i) & 4 == 0),
+        };
+        let mesh_quad = self.s.mesh.is_some() && quad && matches!(dpp, Dpp::Row { .. });
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
@@ -8686,16 +8755,45 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
+        // The same lane pattern in every quad: a quad permutation, or DPP8 whose second quad
+        // of eight picks as its first.
+        let lanes = match dpp {
+            Dpp::Row { ctrl, .. } => Some([0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8)),
+            Dpp::Lanes { sel, .. } if (sel ^ sel >> 12) & 0x6DB == 0 => {
+                Some([0, 1, 2, 3].map(|i| (sel >> (3 * i) & 3) as u8))
+            }
+            Dpp::Lanes { .. } => None,
+        };
+        let pixel_quad = !mesh_quad && self.helpers_read(quad);
         let mut r = if mesh_quad {
             self.quad_pick(x, src)
-        } else if let Dpp::Row { ctrl, .. } = dpp
-            && self.helpers_read(quad)
-        {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+        } else if pixel_quad {
+            self.quad_from(x, src, lanes)
         } else {
             self.read_lane(x, src)
         };
         let mut enable = None;
+        // A source lane outside EXEC (without fetch-inactive): DPP8 and bound_ctrl read 0
+        // from it, else the lane does not write. Not the same as a destination outside EXEC,
+        // which only keeps its own value.
+        let fi = match dpp {
+            Dpp::Row { fi, .. } | Dpp::Lanes { fi, .. } => fi,
+        };
+        let mut source_on = None;
+        if pixel_quad
+            && !fi
+            && let Some(exec) = exec
+        {
+            let bits = self.s.m.cast(c, Cast::ZExt, exec, self.s.t.i32);
+            let source = self.quad_from(bits, src, lanes);
+            let z = k(self, 0);
+            let on = self.s.m.cmp(c, pred::NE, source, z);
+            if zero || matches!(dpp, Dpp::Lanes { .. }) {
+                r = self.s.m.select(c, on, r, z);
+            } else {
+                source_on = Some(on);
+            }
+        }
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
@@ -8718,6 +8816,12 @@ impl<'a> Lower<'a> {
             let (one, z) = (k(self, 1), k(self, 0));
             let both = self.s.m.bin(c, Bin::And, both, one);
             let on = self.s.m.cmp(c, pred::NE, both, z);
+            enable = Some(match enable {
+                Some(e) => self.s.m.bin(c, Bin::And, e, on),
+                None => on,
+            });
+        }
+        if let Some(on) = source_on {
             enable = Some(match enable {
                 Some(e) => self.s.m.bin(c, Bin::And, e, on),
                 None => on,
@@ -12943,7 +13047,16 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            // A pixel's colour export before its last one, under the same EXEC: the lanes
+            // outside it are killed at the last one (a lane of a live quad that runs on as a
+            // helper gets here too, [`crate::structure`]).
+            let same_as_done = self.s.pixel
+                && !e.done
+                && (i + 1..self.x.p.blocks[b].insts.len()).any(|k| {
+                    self.exports.get(&(b, k)).is_some_and(|d| d.done)
+                        && self.x.st.guards[b][k] == self.x.st.guards[b][i]
+                });
+            if !(e.done && self.s.pixel || same_as_done) {
                 return Err("a conditional export");
             }
             let t = self.s.m.bool(true);

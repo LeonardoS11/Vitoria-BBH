@@ -3226,8 +3226,14 @@ impl HostHeap {
         // (`victory_shader::emit::constants_own_slot`): a raw view of the
         // copy, not a constant buffer view.
         if victory_shader::emit::constants_own_slot() {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            // SAFETY: a live buffer.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu - base;
+            let first = offset / 4;
+            // The constant buffer's rounded size may reach past the buffer's
+            // end: the view stops there, as `constant_raw_at`'s does (mgrein
+            // 9849f04: a raw view past the end lost an RTX 4070, 877d5b4).
+            let elements = (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3235,13 +3241,13 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
                 },
             };
-            if desc.SizeInBytes == 0 {
+            if elements == 0 {
                 null_buffer_view(self.at(index));
             } else {
                 // SAFETY: a slot of our heap; the range lies in the live buffer.
@@ -3261,8 +3267,12 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            // SAFETY: a live buffer.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu - base;
+            let first = offset / 4;
+            // (Stops at the buffer's end, as above.)
+            let elements = ((u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32).max(1);
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3270,7 +3280,7 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -4534,6 +4544,9 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if address == 0 || size == 0 {
+                return None;
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
@@ -5603,6 +5616,30 @@ mod tests {
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    #[test]
+    fn null_cbvs_clear_the_host_slot_and_raw_twin() {
+        use std::sync::atomic::Ordering;
+
+        let Some(host) = host() else { return };
+        probe_view_limit();
+        let heap = HostHeap::new(false, 4).expect("a view heap on the host device");
+        let (buffer, _) = host.upload_buffer(256).expect("an upload buffer");
+        // SAFETY: the upload buffer remains alive for every descriptor write.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        for view in [View::Constant(0, 0), View::Constant(0, 256), View::Constant(0x1000, 0)] {
+            heap.constant_at(0, &buffer, gpu, 256);
+            assert!(heap.kept_in(0).is_some());
+            assert!(heap.twins.first().is_none_or(|twin| twin.load(Ordering::Relaxed)));
+            assert!(make(&view, heap.cpu(1)).is_none());
+            heap.make_at(0, &view);
+            assert!(heap.kept_in(0).is_none());
+            assert!(heap.twins.first().is_none_or(|twin| !twin.load(Ordering::Relaxed)));
+            // SAFETY: a plain device query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        }
+        eprintln!("null CBVs exercised on the host device, raw twins: {}", !heap.twins.is_empty());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

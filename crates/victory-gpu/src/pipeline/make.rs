@@ -170,7 +170,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match compute_wait() {
             // A dispatch: waited for until its pipeline is made, past the
             // frame's budget (at most this long).
-            Some(most) if p.graphics.is_none() => wait_made(p, most),
+            // (No longer than the frame has left of `stall_bound`.)
+            Some(most) if p.graphics.is_none() => {
+                let most = stall_left(crate::frame::current()).map_or(most, |left| most.min(left));
+                if !most.is_zero() {
+                    wait_made(p, most);
+                }
+            }
             _ => wait(p, crate::frame::current()),
         }
     }
@@ -260,11 +266,58 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// The longest a title frame may stand in waits for pipelines, all of them
+/// together (`VICTORY_PIPELINE_STALL_MS`, 20 s; 0: no such bound). The two
+/// budgets are each a frame's (10 s and 10 s in the recipe), and with
+/// textures waited for too, the world's first frame on a cold driver cache
+/// stood over 30 s: the title's watchdog then ends the run on purpose (a
+/// write to address 0 from its watchdog thread; this PC f2 at 73 s, pc-heitor
+/// t00336 at 78 s, pc-pedro at ~86 s, all with hundreds of pipelines being
+/// made). Past this bound the frame's draws and dispatches whose pipelines
+/// are not made are dropped, as past a budget.
+fn stall_bound() -> Option<Duration> {
+    static BOUND: OnceLock<Option<Duration>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_STALL_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(20_000);
+        (millis > 0).then(|| Duration::from_millis(millis))
+    })
+}
+
+/// What is left to frame `frame` of [`stall_bound`], counted from its first
+/// wait for a pipeline (`None`: no bound).
+fn stall_left(frame: u64) -> Option<Duration> {
+    let bound = stall_bound()?;
+    static FIRST: Mutex<(u64, Option<Instant>)> = Mutex::new((u64::MAX, None));
+    let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+    if first.0 != frame {
+        *first = (frame, Some(Instant::now()));
+        return Some(bound);
+    }
+    let left = bound.saturating_sub(first.1.map_or(Duration::ZERO, |t| t.elapsed()));
+    if left.is_zero() {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.swap(frame, Ordering::Relaxed) != frame {
+            tracing::warn!(
+                frame,
+                ms = bound.as_millis() as u64,
+                "a title frame stood in waits for pipelines past VICTORY_PIPELINE_STALL_MS: the rest of it is not waited for (the title's watchdog ends the run at about 30 s)"
+            );
+        }
+    }
+    Some(left)
+}
+
+/// Whether frame `frame` has stood in waits for pipelines past
+/// [`stall_bound`].
+fn stalled(frame: u64) -> bool {
+    stall_left(frame).is_some_and(|left| left.is_zero())
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    if budget.is_zero() || stalled(frame) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is

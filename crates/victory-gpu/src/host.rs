@@ -1481,6 +1481,9 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Open, reset and with nothing recorded, in a title's list whose host
+    /// side a submission took ([`HostList::spare`]).
+    spare: std::sync::atomic::AtomicBool,
     /// The list let go of what its recording uses but still holds the
     /// recording ([`HostList::let_go_recording`]): its commands name
     /// scratch memory, uploads and descriptor slots that serve other lists
@@ -4638,6 +4641,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                spare: std::sync::atomic::AtomicBool::new(false),
                 stale: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -6914,7 +6918,32 @@ impl HostList {
         times
     }
 
+    /// This list, open (new, or reset as it came back to the pool), takes
+    /// the place of one a submission took from a title's list, and nothing
+    /// records into it before the title resets its list. It was closed for
+    /// that reset, which reset it once more: a close on the submitting thread
+    /// for a list that held nothing. It stays open, and that reset finds it
+    /// so ([`HostList::reset`]). `VICTORY_LIST_SPARE=0`: closed, as before
+    /// (pr0vId3nce 43d6d32 and a0f41f2).
+    pub(crate) fn spare(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SPARE").is_none_or(|v| v != "0")) {
+            self.spare.store(true, Ordering::Relaxed);
+        } else {
+            self.close();
+        }
+    }
+
+    /// A list still as [`HostList::spare`] left it is closed after all: the
+    /// title submits its list again without a reset between.
+    pub(crate) fn spare_closed(&self) {
+        if self.spare.load(Ordering::Relaxed) {
+            self.close();
+        }
+    }
+
     pub(crate) fn close(&self) {
+        self.spare.store(false, Ordering::Relaxed);
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
@@ -6967,6 +6996,22 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // Open and reset already, nothing recorded since ([`HostList::spare`]).
+        if self.spare.swap(false, Ordering::Relaxed) {
+            if self.untouched() {
+                self._alive.used();
+                return;
+            }
+            // Recorded into before this reset: closed first, as it was when
+            // a submission took its place (an open list refuses the reset).
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    "a host list kept open for its title's next reset (VICTORY_LIST_SPARE) was recorded into before it: closed, then reset"
+                );
+            }
+            self.close();
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");

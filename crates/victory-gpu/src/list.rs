@@ -361,6 +361,30 @@ fn fresh_list(open: bool) -> Option<crate::host::HostList> {
     Some(list)
 }
 
+/// A host list for a title's list whose host side a submission takes: one
+/// that waits closed in the pool stays so (the title's reset resets it, as
+/// before); one that is open (new, or pooled open) is kept open for that
+/// reset instead of closed now (`HostList::spare`).
+#[cfg(windows)]
+fn spare_list() -> Option<crate::host::HostList> {
+    let idle = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = idle.0.pop();
+        if let Some(Idle(_, bytes)) = &taken {
+            idle.1 -= bytes;
+        }
+        taken
+    };
+    let (list, closed) = match idle {
+        Some(Idle(list, _)) => (list, pool_closed()),
+        None => (crate::host::host().and_then(|h| h.new_list().ok())?, false),
+    };
+    if !closed {
+        list.spare();
+    }
+    Some(list)
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -512,14 +536,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if list.host.as_ref().is_some_and(crate::host::HostList::stale) {
             continue;
         }
-        // Closed: the title's next call on its list is a reset, which
-        // wants it so.
-        let Some(fresh) = fresh_list(false) else {
+        // The title's next call on its list is a reset: closed, or open
+        // and marked for it (`HostList::spare`).
+        let Some(fresh) = spare_list() else {
             continue;
         };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // (Submitted again with no reset between: the spare one, closed.)
+        host.spare_closed();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -588,9 +614,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         if unsafe { (*list).host.as_ref() }.is_some_and(crate::host::HostList::stale) {
             continue;
         }
-        // Closed: the title's next call on its list is a reset, which
-        // wants it so.
-        let Some(fresh) = fresh_list(false) else {
+        // The title's next call on its list is a reset: closed, or open
+        // and marked for it (`HostList::spare`).
+        let Some(fresh) = spare_list() else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -599,6 +625,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            // (Submitted again with no reset between: the spare one, closed.)
+            host.spare_closed();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =

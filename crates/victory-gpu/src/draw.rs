@@ -3421,6 +3421,7 @@ impl State {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
+        self.ambient_before(list, p);
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
@@ -3457,14 +3458,38 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        self.ambient_at(list, p, role, false)
+    }
+
+    /// Right before a dispatch of the miss program (bound first, so that its
+    /// tables are known): what its image holds is noted, so that the
+    /// stand-in after it changes only what the program wrote
+    /// (`crate::ambient::before_miss`). Binds `p` again after its own pass.
+    fn ambient_before(&mut self, list: &HostList, p: &HostPipeline) {
+        let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient) else {
+            return;
+        };
+        if !crate::ambient::on() || !crate::ambient::notes_before() {
+            return;
+        }
+        if self.ambient_at(list, p, role, true) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            if !self.bind(list, p, true) {
+                once!("the miss program could not be bound again after the stand-in's note");
+            }
+        }
+    }
+
+    fn ambient_at(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, before: bool) -> bool {
         use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
-        // here is of what lies under it); the alpha layer only with
-        // VICTORY_AMBIENT_SPECULAR_ALPHA=1 (its depth is the opaque one
+        // here is of what lies under it); the alpha layer as
+        // `crate::ambient::follows_layer` says (its depth is the opaque one
         // behind glass and foam: foxhound 2db59d4, 9f6fb77).
         let layer = match role {
             Role::Miss => t
@@ -3478,11 +3503,10 @@ impl State {
                 .unwrap_or(u32::MAX),
             _ => 0,
         };
-        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
-        if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
-        {
-            crate::ambient::note_miss(MissNote::Water);
+        if role == Role::Miss && !crate::ambient::follows_layer(layer) {
+            if !before {
+                crate::ambient::note_miss(MissNote::Water);
+            }
             return false;
         }
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
@@ -3501,7 +3525,9 @@ impl State {
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
-                crate::ambient::note_miss(MissNote::NotReady);
+                if !before {
+                    crate::ambient::note_miss(MissNote::NotReady);
+                }
             }
             return false;
         };
@@ -3532,17 +3558,23 @@ impl State {
         if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
-                crate::ambient::note_miss(MissNote::NotReady);
+                if !before {
+                    crate::ambient::note_miss(MissNote::NotReady);
+                }
             }
             return false;
         }
-        let ran = crate::ambient::after(list, role, &Views {
+        let views = Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
-        });
+        };
+        if before {
+            return crate::ambient::before_miss(list, &views);
+        }
+        let ran = crate::ambient::after(list, role, &views);
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
@@ -4902,6 +4934,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH && !matches!(run, Some(RunClamp::Join)) {
+            self.ambient_before(list, p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

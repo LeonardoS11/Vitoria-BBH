@@ -4,7 +4,8 @@
 //! in use, the PC's shared memory in use), the process's private memory,
 //! and how long the title has run. A long game that turns bad (the washed-out
 //! picture after about ten minutes, pc-amigo1, 26/11) shows here what was
-//! running out when it did.
+//! running out when it did. Said as warnings so that the play sessions' logs,
+//! which keep warnings only, have them.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -40,7 +41,7 @@ pub(crate) fn frame() {
     let again = k[4] - BEFORE[1].swap(k[4], Relaxed);
     let [host_textures, host_bytes] = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let [queued, due, away, partly, oldest] = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Relaxed));
-    tracing::info!(
+    tracing::warn!(
         "levels at minute {minute}, textures: host copies the title fills {} alive {} MB, in the minute {let_go} let go as idle          and {again} made again (since the start {} let go {} MB, {} made again {} MB); host textures {host_textures} alive {} MB;          textures picked by index: {queued} slots, {due} due (the oldest {oldest} frames), {away} waiting for their memory,          {partly} uploaded in part",
         k[0],
         mb(k[1]),
@@ -50,7 +51,7 @@ pub(crate) fn frame() {
         mb(k[5]),
         mb(host_bytes)
     );
-    tracing::info!(
+    tracing::warn!(
         "levels at minute {minute} ({} frames): dynamic slots {} free of {} (fewest in the minute {}), {refused} tables refused          since the start; the card's memory {} MB in use of a budget of {} MB, the PC's shared memory {} MB in use;          the process's private memory {} MB",
         FRAMES.swap(0, Relaxed),
         slots.map_or(0, |s| s.0),

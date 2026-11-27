@@ -1412,3 +1412,28 @@ fn a_backward_permute_reads_within_the_lanes_half() {
     }
     eprintln!("ran on the hardware device (threads, host wave): {ran:?}");
 }
+
+/// A select on a lane mask held as a number takes the lane's own bit of it, so the program
+/// needs the console's lanes, as one reading the mask as data does (trustno1 #52, e399f15:
+/// in a release build each lane took the bit of its host lane; a debug build stopped on the
+/// assertion in `cross_lane`).
+#[test]
+fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
+    let words = [
+        0xBEEA_03FF, // s_mov_b32 vcc_lo, 0x55555555 (every other lane)
+        0x5555_5555,
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x0200_0A80, // v_cndmask_b32 v0, 0, v5, vcc_lo
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ];
+    // 64 threads in waves of 32: two console waves, and no LDS
+    let native = native_of(&words, false, 64);
+    let p = crate::spill::build(&native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(
+        p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| lower::selects_on_mask_data(&st, i)),
+        "the select on a mask as data is seen"
+    );
+    assert_eq!(flag_wave(&native), Some(32));
+}

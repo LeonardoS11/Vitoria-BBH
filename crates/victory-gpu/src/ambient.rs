@@ -195,14 +195,96 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+/// How the stand-in for reflections makes its value
+/// (`VICTORY_AMBIENT_SPECULAR_MODE`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+enum SpecularMode {
+    /// The estimate along a direction reflected about a normal taken from
+    /// the depth, per texel (foxhound's; `local`).
+    Local = 0,
+    /// The title's own value, made no brighter than `share` times the mean
+    /// light of the room and, as far as it was brighter, of the room's
+    /// colour (`bound`). Per texel it reads only the texel: right whatever
+    /// place of the picture the title's texel stands for.
+    Bound = 1,
+    /// Diagnostics: nothing written (`none`), the passes still recorded.
+    None = 2,
+    /// Diagnostics: `share` times the room's mean everywhere (`flat`).
+    Flat = 3,
+    /// Diagnostics: the texels `bound` changes, in magenta (`mark`).
+    Mark = 4,
+}
+
+fn parse_mode(set: &str) -> SpecularMode {
+    match set.trim() {
+        "local" => SpecularMode::Local,
+        "none" => SpecularMode::None,
+        "flat" => SpecularMode::Flat,
+        "mark" => SpecularMode::Mark,
+        _ => SpecularMode::Bound,
+    }
+}
+
+/// Whether the stand-in for reflections follows the miss program of rays of
+/// this layer (its first root constant). Opaque surfaces always; the alpha
+/// layer with `VICTORY_AMBIENT_SPECULAR_ALPHA=1`, or by default where the
+/// stand-in reads only the texel (`bound`: the depth there, of the opaque
+/// surface behind glass and foam, is not read). Water's never: outdoors its
+/// sky is the right one.
+pub(crate) fn follows_layer(layer: u32) -> bool {
+    static ALPHA: OnceLock<Option<bool>> = OnceLock::new();
+    let alpha = *ALPHA.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA")
+            .ok()
+            .map(|v| v.trim() == "1")
+    });
+    match layer {
+        MISS_OPAQUE => true,
+        MISS_ALPHA => alpha.unwrap_or(matches!(
+            specular_mode(),
+            SpecularMode::Bound | SpecularMode::Mark
+        )),
+        _ => false,
+    }
+}
+
+fn specular_mode() -> SpecularMode {
+    static SET: OnceLock<SpecularMode> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let mode = parse_mode(&std::env::var("VICTORY_AMBIENT_SPECULAR_MODE").unwrap_or_default());
+        tracing::info!(
+            ?mode,
+            "how the stand-in for reflections is made (VICTORY_AMBIENT_SPECULAR_MODE)"
+        );
+        mode
+    })
+}
+
 /// The title's leftover light is kept between these multiples of the
 /// estimate: with rays, the band's; without, at least the estimate and at
 /// most four times it.
 fn bounds() -> (f32, f32) {
     match rt_band() {
         Some(b) if crate::pipeline::builder_runs() => (b.least, b.most),
-        _ => (1.0, 4.0),
+        _ => (1.0, most()),
     }
+}
+
+/// Without rays, the most the title's leftover diffuse light counts for, as
+/// a multiple of the estimate (`VICTORY_AMBIENT_MOST`; unset: 4). What its
+/// probes keep of the sky's light indoors comes through up to that: blue and
+/// white blotches on sheets, pillows and floors.
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        let most = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 1.0).unwrap_or(4.0);
+        if !set.is_empty() {
+            tracing::info!(most, "the title's leftover diffuse light counts for at most this many times the estimate (VICTORY_AMBIENT_MOST)");
+        }
+        most
+    })
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -302,7 +384,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -313,6 +395,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
+    uint mode; uint noted; uint pad1; uint pad2;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -323,6 +406,14 @@ RWStructuredBuffer<float4> points : register(u2);
 // For the light probe (`crate::lightprobe`): sampled pixels, and the sums of
 // what the title's resolve left, what was found and what was written.
 RWByteAddressBuffer stats : register(u3);
+// What each texel of the reflections' image held right before the miss
+// program ran (a hash of it).
+RWStructuredBuffer<uint> marks : register(u4);
+#define MARKS (4u << 20)
+uint mark_of(float3 c) {
+    uint3 u = asuint(c);
+    return (u.x * 0x9E3779B1u) ^ (u.y * 0x85EBCA77u) ^ (u.z * 0xC2B2AE3Du) ^ 0x27D4EB2Fu;
+}
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -435,6 +526,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void note(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h || at.y * w + at.x >= MARKS) return;
+    marks[at.y * w + at.x] = mark_of(reflected[at.xy]);
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -445,6 +544,45 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    if (mode == 2) return;
+    // Only what the miss program wrote: the image's memory may hold another
+    // of the title's images when it had no rays.
+    if (noted != 0 && at.y * w + at.x < MARKS && mark_of(reflected[at.xy]) == marks[at.y * w + at.x]) return;
+    float3 room = max(cells[CELLS].rgb, 0.0);
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : room;
+    if (mode == 3) {
+        reflected[at.xy] = room * level;
+        return;
+    }
+    if (mode == 4) {
+        // Diagnostics: the texels `bound` changes, in magenta.
+        float3 had = reflected[at.xy];
+        if (dot(had, LUMA) > level * dot(room, LUMA) || any(isnan(had)) || any(isinf(had)))
+            reflected[at.xy] = float3(4.0, 0.0, 4.0) * max(dot(room, LUMA), 0.05);
+        return;
+    }
+    if (mode == 1) {
+        // The title's value (the sky's light, for rays that found nothing),
+        // no brighter than `level` times the room's mean; what was brighter
+        // takes the room's colour as far as it was cut.
+        float3 had = reflected[at.xy];
+        had = any(isnan(had)) || any(isinf(had)) ? 0.0 : max(had, 0.0);
+        float lum = dot(had, LUMA);
+        float top = level * dot(room, LUMA);
+        if (lum <= top || top <= 0.0) return;
+        // Above the top, brightness is compressed (a tenth of a stop per
+        // stop: the sky's 100 to 1000 times come to 1.7 to 2 times the top),
+        // not cut: texels cut to one level make a patch of no variance, and
+        // the title's denoiser leaves such patches black (bands along walls
+        // and the bed's edge, a mottled face).
+        float x = lum / top;
+        float want = top * (1.0 + 0.1 * log2(x));
+        float3 scaled = had * (want / lum);
+        // Of the room's colour as far as it was brighter (the sky is blue).
+        float3 tint = room * (want / max(dot(room, LUMA), 1e-6));
+        reflected[at.xy] = lerp(scaled, tint, saturate(1.0 - 1.0 / x));
+        return;
+    }
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -601,9 +739,11 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    note: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
+    marks: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -634,6 +774,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let note = pipeline("REFLECT", s!("note"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -644,9 +785,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        note,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
+        marks: made(MARKS * 4)?,
     })
 }
 
@@ -780,11 +923,82 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// Texels of the reflections' image the notes have room for.
+const MARKS: u64 = 4 << 20;
+
+thread_local! {
+    /// The image noted right before the miss program's dispatch on this
+    /// thread (its view's place in the heap), for the stand-in after it.
+    static NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the stand-in for reflections notes the image before the miss
+/// program runs, and then changes only the texels it wrote
+/// (`VICTORY_AMBIENT_SPECULAR_NOTE`, on by default; `0`: every texel, as
+/// before). The program is run indirect and, in a frame with no rays to
+/// miss, writes nothing: the title has the image's memory in use for
+/// something else then (a face's skin came out mottled, bands along walls
+/// black), which a stand-in written over every texel spoils.
+pub(crate) fn notes_before() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    specular().is_some()
+        && *SET.get_or_init(|| {
+            std::env::var("VICTORY_AMBIENT_SPECULAR_NOTE").map_or(true, |v| v.trim() != "0")
+        })
+}
+
+/// Right before the miss program, with its tables bound: notes what each
+/// texel of its image holds. Replaces the list's compute root signature and
+/// pipeline; false if it recorded nothing.
+pub(crate) fn before_miss(list: &HostList, views: &Views) -> bool {
+    NOTED.with(|n| n.set(0));
+    let Some(pass) = pass() else {
+        return false;
+    };
+    if u64::from(views.size[0]) * u64::from(views.size[1]) > MARKS {
+        once_said("no note of the reflections' image: larger than the notes have room for");
+        return false;
+    }
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    list.keep(&pass.stats);
+    list.keep(&pass.marks);
+    let words = [0u32; 20];
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the views set; the program's
+    // tables are bound, so its image is in the state its view needs.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.depth);
+        l.SetComputeRootDescriptorTable(2, views.image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.marks.GetGPUVirtualAddress());
+        l.SetPipelineState(&pass.note);
+        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    NOTED.with(|n| n.set(views.image.ptr));
+    true
+}
+
+fn once_said(what: &'static str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!("{what}");
+    }
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    // Whether the image was noted right before this very dispatch.
+    let noted = role == Role::Miss && NOTED.with(|n| n.replace(0)) == views.image.ptr;
     let Some(pass) = pass() else {
         return false;
     };
@@ -821,7 +1035,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 20];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -836,6 +1050,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    let mode = if role == Role::Miss {
+        specular_mode()
+    } else {
+        SpecularMode::Local
+    };
+    words[16] = mode as u32;
+    words[17] = u32::from(noted);
+    list.keep(&pass.marks);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -843,12 +1065,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 20, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(6, pass.marks.GetGPUVirtualAddress());
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -870,9 +1093,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                // stand-in makes them later in the frame. Only the
+                // estimate along the reflected direction reads them.
+                if mode == SpecularMode::Local {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -925,6 +1151,11 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+        assert_eq!(parse_mode(""), SpecularMode::Bound);
+        assert_eq!(parse_mode("local"), SpecularMode::Local);
+        assert_eq!(parse_mode(" none "), SpecularMode::None);
+        assert_eq!(parse_mode("flat"), SpecularMode::Flat);
+        assert_eq!(parse_mode("mark"), SpecularMode::Mark);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

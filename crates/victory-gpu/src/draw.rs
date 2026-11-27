@@ -4932,6 +4932,19 @@ impl State {
         } else {
             self.drew(list, Some(p));
         }
+        // The stand-in for reflections after the program that gives rays
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`), which
+        // the title runs indirect (foxhound 2db59d4). Not after one joined to
+        // the run before: the tables noted are another program's.
+        if kind == DISPATCH
+            && !matches!(run, Some(RunClamp::Join))
+            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         // Of a run that read a batch ([`in_place_batch`]): the next execution
         // with arguments in place may read it too, unless this one may have
         // written buffers (a dispatch, shaders that store, or a light probe

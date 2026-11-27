@@ -14,6 +14,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 pub(crate) mod copies;
+pub(crate) mod scratch_views;
 
 /// `CreateShaderResourceView` of `resource` (none: a null view) at `at`, a
 /// slot of a heap of views: copied from the one this thread kept if it keeps
@@ -3245,7 +3246,14 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
-    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+    ///
+    /// With `views` (the memory is that of a list's scratch chunk, from that
+    /// offset in it: `VICTORY_CHUNK_VIEWS=1`), the views are copied from
+    /// those the chunk kept, or made there and kept ([`scratch_views`]).
+    /// Each description below is a function of the chunk (whose buffer,
+    /// address and width do not change while it lives), the offset and the
+    /// rounded size, which is what the chunk keeps them by.
+    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, views: Option<&crate::host::ScratchViews>) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         if host().is_none() {
@@ -3287,7 +3295,10 @@ impl HostHeap {
                 null_buffer_view(self.at(index));
             } else {
                 // The range lies in the live buffer.
-                create_srv(Some(buffer), Some(&raw), self.at(index));
+                let make = |to| create_srv(Some(buffer), Some(&raw), to);
+                if !views.is_some_and(|(kept, at)| kept.through(scratch_views::Kind::Raw, *at, desc.SizeInBytes, self.at(index), make)) {
+                    make(self.at(index));
+                }
             }
             self.put(index);
             self.twin_made(index, false);
@@ -3295,7 +3306,10 @@ impl HostHeap {
             return;
         }
         // The memory is the caller's, of `buffer`.
-        create_cbv(Some(buffer), &desc, self.at(index));
+        let make = |to| create_cbv(Some(buffer), &desc, to);
+        if !views.is_some_and(|(kept, at)| kept.through(scratch_views::Kind::Constant, *at, desc.SizeInBytes, self.at(index), make)) {
+            make(self.at(index));
+        }
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
@@ -3305,7 +3319,8 @@ impl HostHeap {
             let offset = gpu - base;
             let first = offset / 4;
             // (Stops at the buffer's end, as above.)
-            let elements = ((u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32).max(1);
+            let clamped = (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32;
+            let elements = clamped.max(1);
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3319,8 +3334,15 @@ impl HostHeap {
                     },
                 },
             };
-            // The range lies in the live buffer.
-            create_srv(Some(buffer), Some(&raw), twin);
+            // The range lies in the live buffer. Kept with the chunk only
+            // where it is the same view as the slot's own raw one above (some
+            // bytes before the end): the chunk keeps raw views by offset and
+            // size alone.
+            let make = |to| create_srv(Some(buffer), Some(&raw), to);
+            let views = views.filter(|_| clamped > 0);
+            if !views.is_some_and(|(kept, at)| kept.through(scratch_views::Kind::Raw, *at, desc.SizeInBytes, twin, make)) {
+                make(twin);
+            }
         }
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
@@ -5611,7 +5633,7 @@ mod tests {
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
-        heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472);
+        heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472, None);
         assert!(alive(), "a view of the list's own memory");
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
@@ -5629,7 +5651,7 @@ mod tests {
         // SAFETY: the upload buffer remains alive for every descriptor write.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         for view in [View::Constant(0, 0), View::Constant(0, 256), View::Constant(0x1000, 0)] {
-            heap.constant_at(0, &buffer, gpu, 256);
+            heap.constant_at(0, &buffer, gpu, 256, None);
             assert!(heap.kept_in(0).is_some());
             assert!(heap.twins.first().is_none_or(|twin| twin.load(Ordering::Relaxed)));
             assert!(make(&view, heap.cpu(1)).is_none());

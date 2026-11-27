@@ -158,6 +158,20 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// For the run of the texture pass `State::bake_sources_pass` makes
+    /// before a draw of the title's decoration bake: the title slots that
+    /// draw samples and that wait in the queue, and the bytes the run may
+    /// upload. That run serves them alone, whatever their turn, and none of
+    /// the queue's upkeep (a pass of this frame did or will do it).
+    static PASS_SOURCES: std::cell::RefCell<Option<(Vec<u32>, u64)>> = const { std::cell::RefCell::new(None) };
+    /// What that run did with them: uploaded, their bytes, and left for
+    /// their turn because the run's bytes were spent.
+    static PASS_SOURCED: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// The tables a pixel shader reads as a decoration bake does
+    /// ([`bake_tables`]), by the shader's hash: asked at every draw, so the
+    /// shape is read once per shader.
+    static BAKE_TABLES: std::cell::RefCell<std::collections::HashMap<String, Option<BakeTables>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -223,6 +237,161 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 /// targets and name no texture in a table.
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+
+/// Where a pixel shader of the title's decoration bake finds what it
+/// samples (fxceless #1264, UwUCammie): the root parameter of its one
+/// table, and in that table the dwords of its buffer of decoration records
+/// and of its constants.
+///
+/// The bake names no texture in a table, so the draw's own textures are
+/// in the queue of textures picked by index like any other, and wait their
+/// turn there: a source still waiting when the bake runs is baked as
+/// nothing or as stale bytes, and what is baked stays (wrong or flickering
+/// skin and decorations). Its constants hold the view heap indices of up
+/// to five textures (bytes 0x20, 0x30, 0x40, 0x50 and 0x60) and the records
+/// it walks (first at 0x78, the one past the last at 0x7c); a record is 304
+/// bytes and holds five more indices (bytes 0, 0x10, 0x20, 0x30 and 0x40).
+/// The same in all 322 bake programs of the title but for the two table
+/// offsets, which is why the program is recognized by this shape rather
+/// than by a list of hashes. An index counts only if the slot it names
+/// holds a texture view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BakeTables {
+    slot: u8,
+    records: u32,
+    constants: u32,
+}
+
+/// The stride of the bake's records.
+const BAKE_RECORD: u64 = 304;
+/// Where its constants and each of its records hold view heap indices.
+const BAKE_CONSTANT_INDICES: [usize; 5] = [0x20, 0x30, 0x40, 0x50, 0x60];
+const BAKE_RECORD_INDICES: [usize; 5] = [0, 0x10, 0x20, 0x30, 0x40];
+
+/// [`BakeTables`] of pipeline `p`, if its pixel shader reads exactly two
+/// things through tables, both in the same table: a structured buffer of
+/// 304-byte records and a constant buffer.
+fn bake_tables(p: &HostPipeline) -> Option<BakeTables> {
+    let stage = p.stages.iter().find(|s| s.shader.stage == "pixel")?;
+    let read = || {
+        let mut tabled = stage.translated().used.iter().filter(|u| u.root == RootType::Table);
+        let (a, b) = (tabled.next()?, tabled.next()?);
+        if tabled.next().is_some() {
+            return None;
+        }
+        let (records, constants) = if a.kind == ResourceType::Srv { (a, b) } else { (b, a) };
+        (records.kind == ResourceType::Srv
+            && u64::from(records.stride) == BAKE_RECORD
+            && constants.kind == ResourceType::Cbv
+            && records.slot == constants.slot)
+            .then_some(BakeTables {
+                slot: records.slot,
+                records: records.table_offset_dwords,
+                constants: constants.table_offset_dwords,
+            })
+    };
+    BAKE_TABLES.with_borrow_mut(|known| match known.get(stage.shader.hash.as_str()) {
+        Some(&tables) => tables,
+        None => {
+            let tables = read();
+            known.insert(stage.shader.hash.clone(), tables);
+            tables
+        }
+    })
+}
+
+/// The view heap indices a bake draw names, in order and each once, and
+/// the records it walks with how many of them were read: from its
+/// constants, and from the records `first..end` they give and the one
+/// after them, which the program looks at as well; no more records than
+/// the buffer holds (`held`), and no more than 256 (a bound on what one
+/// draw costs to look at). `record` reads the start of one.
+fn bake_named(
+    constants: &[u8; 0x80],
+    held: u32,
+    mut record: impl FnMut(u32) -> Option<[u8; 0x44]>,
+) -> (Vec<u32>, (u32, u32)) {
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let mut named: Vec<u32> = BAKE_CONSTANT_INDICES.iter().map(|&at| word(constants, at)).collect();
+    let (first, end) = (word(constants, 0x78), word(constants, 0x7c));
+    let mut read = 0;
+    // (No record is looked at where none is walked.)
+    let last = if end > first { end.saturating_add(1) } else { first };
+    for i in first..last.min(held).min(first.saturating_add(256)) {
+        let Some(record) = record(i) else {
+            break;
+        };
+        named.extend(BAKE_RECORD_INDICES.iter().map(|&at| word(&record, at)));
+        read += 1;
+    }
+    named.sort_unstable();
+    named.dedup();
+    (named, (end.saturating_sub(first), read))
+}
+
+/// What is done for a decoration bake draw's own textures
+/// (`VICTORY_BAKE_SOURCES`, fxceless #1264): unset or anything else,
+/// nothing, and no draw is even looked at; `count`, the textures each such
+/// draw samples are looked up and counted for the frame line, nothing is
+/// uploaded; `1`, those still waiting in the queue are also uploaded just
+/// before the draw, on the thread that records it. Upstream ran this always
+/// and with up to 1 GiB a draw; here it is off by default and the frame's
+/// bake draws together may upload `VICTORY_BAKE_SOURCES_MB` (64) megabytes
+/// this way, the rest taking their turn in the queue as before, so a frame
+/// full of bakes cannot stall recording for long. The card's room is
+/// respected as for any other upload of the pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BakeMode {
+    Off,
+    Count,
+    Upload,
+}
+
+/// [`BakeMode`], and the bytes a frame's bake draws may upload for it.
+fn bake_sources_mode() -> (BakeMode, u64) {
+    static MODE: std::sync::OnceLock<(BakeMode, u64)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_BAKE_SOURCES").ok().as_deref().map(str::trim) {
+            Some("count") => BakeMode::Count,
+            Some("1") => BakeMode::Upload,
+            _ => BakeMode::Off,
+        };
+        let mb = std::env::var("VICTORY_BAKE_SOURCES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        if mode != BakeMode::Off {
+            tracing::info!(?mode, megabytes_a_frame = mb, "decoration bake draws' own textures (VICTORY_BAKE_SOURCES)");
+        }
+        (mode, mb << 20)
+    })
+}
+
+/// What a bake draw samples ([`State::bake_sources`]).
+#[derive(Default, Debug)]
+struct BakeSources {
+    /// Slots named that hold a texture view, and their handles.
+    textures: Vec<(u32, u64)>,
+    /// Of them, waiting in the queue of textures picked by index.
+    queued: Vec<u32>,
+    /// Neither waiting nor made from that view, and a texture the title
+    /// placed in memory that is there: the host slot shows nothing of it,
+    /// and nothing would make it (the title wrote a newer view of memory
+    /// this one clashes with, which made this one stale to the layer; the
+    /// bake reads it all the same).
+    unmade: Vec<u32>,
+}
+
+/// For the frame line, taken there: decoration bake draws met with
+/// `VICTORY_BAKE_SOURCES` on; their textures waiting at the draw (queued or
+/// made stale); of those, uploaded before the draw, and their bytes; draws
+/// whose run stopped at `VICTORY_BAKE_SOURCES_MB`; and textures the draws
+/// still sampled wrong after their runs (placed in memory that is there,
+/// with a host slot that shows nothing of them).
+pub(crate) static BAKE_SOURCES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether `VICTORY_BAKE_SOURCES` is set to anything it acts on, for the
+/// frame line.
+pub(crate) fn bake_sources_on() -> bool {
+    bake_sources_mode().0 != BakeMode::Off
+}
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -2288,9 +2457,24 @@ impl State {
     /// of its own before every draw whose pixel shader is one of the
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
+    /// Then, for a draw of the title's decoration bake, what
+    /// `VICTORY_BAKE_SOURCES` asks for its own textures
+    /// ([`State::bake_sources_pass`]): after the budgeted run, which may
+    /// have served them already.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        if compute {
+            return;
+        }
+        self.early_textures_budgeted(list, p);
+        if bake_sources_mode().0 != BakeMode::Off {
+            self.bake_sources_pass(list, p);
+        }
+    }
+
+    /// [`State::early_textures`]' runs within budgets of their own.
+    fn early_textures_budgeted(&self, list: &HostList, p: &HostPipeline) {
         let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        if early_ms == 0 && bake_ms == 0 {
             return;
         }
         let bake = bake_ms > 0
@@ -2353,6 +2537,149 @@ impl State {
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
+    }
+
+    /// For a draw of the title's decoration bake (any pixel shader with the
+    /// bake's tables, [`bake_tables`]; fxceless #1264, UwUCammie): the
+    /// textures it samples by index, read from its own constants and
+    /// records. `VICTORY_BAKE_SOURCES=count`: counted for the frame line.
+    /// `=1`: those still waiting in the queue (or made stale) are also
+    /// uploaded now, into `list` ahead of the draw, within what is left of
+    /// the frame's `VICTORY_BAKE_SOURCES_MB`. The budgeted run before a bake
+    /// serves the queue by its own order and may stop before these; a
+    /// source missing here is baked as nothing or as other bytes, and the
+    /// bake keeps it.
+    fn bake_sources_pass(&self, list: &HostList, p: &HostPipeline) {
+        let (mode, at_most) = bake_sources_mode();
+        let Some(tables) = bake_tables(p) else {
+            return;
+        };
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return;
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let Some(sources) = self.bake_sources(tables, heap, host) else {
+            return;
+        };
+        let waiting = (sources.queued.len() + sources.unmade.len()) as u64;
+        // The bytes the frame's bake draws have uploaded this way so far:
+        // a frame may bake many times, and together they get `at_most`.
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static SPENT: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            SPENT.store(0, Ordering::Relaxed);
+        }
+        let mut done = [0u64; 3];
+        if mode == BakeMode::Upload && waiting > 0 {
+            let left = at_most.saturating_sub(SPENT.load(Ordering::Relaxed));
+            if left == 0 {
+                // Nothing left of the frame's bytes: the draw's sources
+                // take their turn in the queue, as without the switch.
+                done[2] = waiting;
+            } else {
+                host.texture_slots_requeue(&sources.unmade, frame);
+                let slots = sources.queued.iter().chain(&sources.unmade).copied().collect();
+                PASS_SOURCES.set(Some((slots, left)));
+                PASS_SOURCED.set([0; 3]);
+                // A bake's run: its uploads are what the bake samples now,
+                // so they are made from title memory as it is and shown at
+                // once (as for the budgeted bake run).
+                PASS_BUDGET.set(Some((0, 0, true)));
+                crate::texture::BAKING.set(bake_exact());
+                self.heap_textures(list, heap, host);
+                crate::texture::BAKING.set(false);
+                PASS_BUDGET.set(None);
+                PASS_SOURCES.set(None);
+                done = PASS_SOURCED.get();
+                SPENT.fetch_add(done[1], Ordering::Relaxed);
+            }
+        }
+        let missing = Self::bake_missing(&sources, host);
+        for (count, now) in BAKE_SOURCES.iter().zip([1, waiting, done[0], done[1], u64::from(done[2] > 0), missing]) {
+            count.fetch_add(now, Ordering::Relaxed);
+        }
+    }
+
+    /// The textures a draw of the title's decoration bake samples
+    /// ([`BakeTables`]), by what the queue of textures picked by index
+    /// holds of them. `None`: the draw's table does not hold what a bake's
+    /// does.
+    fn bake_sources(
+        &self,
+        tables: BakeTables,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> Option<BakeSources> {
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(tables.slot)) else {
+            return None;
+        };
+        let View::Constant(constants, size) = crate::descriptor::view(table + u64::from(tables.constants) * 4)?
+        else {
+            return None;
+        };
+        let mut words = [0u8; 0x80];
+        if (size as usize) < words.len() || !crate::host::read_into(constants as *const u8, &mut words) {
+            return None;
+        }
+        let (address, len) = crate::descriptor::view(table + u64::from(tables.records) * 4)
+            .and_then(|view| crate::descriptor::host::buffer_range(&view))
+            .unwrap_or((0, 0));
+        let held = u32::try_from(len / BAKE_RECORD).unwrap_or(u32::MAX);
+        let (named, _) = bake_named(&words, held, |i| {
+            let mut record = [0u8; 0x44];
+            crate::host::read_into((address + u64::from(i) * BAKE_RECORD) as *const u8, &mut record).then_some(record)
+        });
+        let mut textures = Vec::new();
+        for index in named {
+            let Some(handle) = heap.handle(index) else {
+                continue;
+            };
+            if crate::descriptor::view(handle).is_some_and(|view| crate::descriptor::host::is_texture_view(&view)) {
+                textures.push((index, handle));
+            }
+        }
+        let indices: Vec<u32> = textures.iter().map(|t| t.0).collect();
+        let mut sources = BakeSources {
+            queued: host.texture_slots_queued(&indices).into_iter().map(|q| q.0).collect(),
+            ..Default::default()
+        };
+        for &(index, handle) in &textures {
+            if !sources.queued.contains(&index) && Self::shows_nothing_of(host, index, handle) {
+                sources.unmade.push(index);
+            }
+        }
+        sources.textures = textures;
+        Some(sources)
+    }
+
+    /// Whether title slot `index` (view `handle`) is of a texture the title
+    /// placed in memory that is there, and its host slot shows nothing of
+    /// it: what a draw picking it samples wrong.
+    fn shows_nothing_of(host: &crate::descriptor::host::HostHeap, index: u32, handle: u64) -> bool {
+        !host.texture_slot_made_from(index, handle)
+            && matches!(
+                crate::descriptor::view(handle),
+                Some(View::Placed(false, resource, desc)) if crate::texture::mapped_bytes(
+                    (u64::from(desc[10]) | u64::from(desc[11]) << 32) as *const u8,
+                    crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc)).unwrap_or(1) as usize,
+                ) > 0
+            )
+    }
+
+    /// Of a bake draw's textures, the ones the draw samples wrong
+    /// ([`State::shows_nothing_of`]), counted when the runs before the
+    /// draw are done: what the switch is measured by.
+    fn bake_missing(sources: &BakeSources, host: &crate::descriptor::host::HostHeap) -> u64 {
+        sources.textures.iter().filter(|&&(index, handle)| Self::shows_nothing_of(host, index, handle)).count() as u64
     }
 
     /// The queue's side of the card accounting line
@@ -2483,55 +2810,72 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // A decoration bake draw's own textures (`State::bake_sources_pass`):
+        // a run for them alone, within bytes of its own. Nothing of the
+        // queue's upkeep is done in it, which a pass of this frame did or
+        // will do; the card's room is asked as for any other run.
+        let sources = PASS_SOURCES.take();
+        let only = sources.is_some();
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
-        if !room {
+        if !room && !only {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
-            host.texture_slots_room(frame);
-        }
-        // Slots whose texture's memory the runtime mapped, unmapped or
-        // wrote since the last pass are due again.
-        host.texture_slots_remapped(frame);
-        host.texture_slots_short(frame);
-        // The slots of textures whose first level with memory (levels on
-        // demand), or whose host copy for one with more levels, changed since
-        // the last pass are made again from it; those whose new view's upload
-        // has run are made from that.
-        host.texture_views_remade();
-        host.texture_slots_flip();
-        // And with room, the textures whose upload left a held level
-        // without the card's memory are uploaded again.
-        if room {
-            host.texture_slots_waiting(frame);
+        if !only {
+            // Room again: the slots held back while the card was full are
+            // due now (`full_card_pass`).
+            if room {
+                host.texture_slots_room(frame);
+            }
+            // Slots whose texture's memory the runtime mapped, unmapped or
+            // wrote since the last pass are due again.
+            host.texture_slots_remapped(frame);
+            host.texture_slots_short(frame);
+            // The slots of textures whose first level with memory (levels
+            // on demand), or whose host copy for one with more levels,
+            // changed since the last pass are made again from it; those
+            // whose new view's upload has run are made from that.
+            host.texture_views_remade();
+            host.texture_slots_flip();
+            // And with room, the textures whose upload left a held level
+            // without the card's memory are uploaded again.
+            if room {
+                host.texture_slots_waiting(frame);
+            }
         }
         let baking = crate::texture::BAKING.get();
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
-        // (Those that are due later after all that are due.)
-        let on_time = due.len();
-        if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
-            static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
-            let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
-        }
-        HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
-        for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
-            count.store(now, Ordering::Relaxed);
-        }
-        // Where the card's memory is, and what the due slots would need
-        // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
-        // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        let (due, on_time, sourced_at_most) = match &sources {
+            // The bake draw's own, due or not, held or not.
+            Some((slots, bytes)) => (host.texture_slots_queued(slots), 0, *bytes),
+            None => {
+                let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+                // (Those that are due later after all that are due.)
+                let on_time = due.len();
+                if baking {
+                    let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+                    static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
+                    let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
+                    let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                    due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+                }
+                HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
+                for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
+                    count.store(now, Ordering::Relaxed);
+                }
+                // Where the card's memory is, and what the due slots would
+                // need (`VICTORY_CARD_ACCOUNTING=1`; a line when the card
+                // first has no room, and every five seconds after it).
+                Self::card_accounting(heap, host, frame, room);
+                (due, on_time, 0)
+            }
+        };
+        let due_len = due.len();
+        let mut sourced_bytes = 0u64;
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -2540,7 +2884,9 @@ impl State {
         // the looks are now only for what that does not tell.)
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+        // (A run for a bake draw's own leaves the time between passes as it
+        // is.)
+        let took = if only { 100 } else { now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1) };
         // (`took` is since the last pass, of any heap and list: several a
         // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
         // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
@@ -2598,10 +2944,23 @@ impl State {
             )
         };
         let began = std::time::Instant::now();
-        BAKE_SERVED.store(0, Ordering::Relaxed);
+        // (Whether the budgeted pass before a bake served all there was is
+        // not a run for one draw's own to say.)
+        if !only {
+            BAKE_SERVED.store(0, Ordering::Relaxed);
+        }
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        for (n, (index, write)) in due.into_iter().enumerate() {
+            // A run for a bake draw's own ends at its own bytes, not at the
+            // frame's budget or time: the draw samples these now.
+            if only {
+                if sourced_bytes >= sourced_at_most {
+                    once!("decoration bake draws sample more than VICTORY_BAKE_SOURCES_MB a frame of textures not on the card yet: the rest take their turn");
+                    let [uploaded, bytes, _] = PASS_SOURCED.get();
+                    PASS_SOURCED.set([uploaded, bytes, (due_len - n) as u64]);
+                    break;
+                }
+            } else if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
             }
@@ -2683,7 +3042,12 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    // (One of a bake draw's own is left so only if its host
+                    // slot shows what was uploaded then: one made stale
+                    // shows nothing.)
+                    if mapped <= host.texture_slot_mapped(index)
+                        && !(only && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)))
+                    {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -2747,7 +3111,7 @@ impl State {
             }
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
-            if !crate::residency::admit_texture_pass(required) {
+            if !crate::residency::admit_texture_pass(required || only) {
                 served = false;
                 break;
             }
@@ -2931,6 +3295,11 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
+            if only {
+                let [uploaded, was, left] = PASS_SOURCED.get();
+                PASS_SOURCED.set([uploaded + 1, was + bytes, left]);
+                sourced_bytes += bytes;
+            }
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
                 room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
@@ -2946,7 +3315,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
-        if baking && served {
+        if baking && served && !only {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
     }
@@ -5044,6 +5413,50 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// A bake draw names the indices in its constants, and those in the
+    /// records its constants give and in the one after them; not those of
+    /// records past the buffer, nor of one that cannot be read.
+    /// (fxceless #1264, UwUCammie.)
+    #[test]
+    fn a_bake_draw_names_the_indices_of_its_constants_and_records() {
+        use super::{BAKE_CONSTANT_INDICES, BAKE_RECORD_INDICES, bake_named};
+        let mut constants = [0u8; 0x80];
+        let put = |bytes: &mut [u8], at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        for (n, at) in BAKE_CONSTANT_INDICES.into_iter().enumerate() {
+            put(&mut constants, at, 100 + n as u32);
+        }
+        // Records 2 and 3, of 9 in all.
+        put(&mut constants, 0, 9);
+        put(&mut constants, 0x78, 2);
+        put(&mut constants, 0x7c, 4);
+        // Record `i` names 1000 + 10 i + n at its n-th place; record 3 the
+        // index of the constants' first once more.
+        let record = |i: u32| {
+            let mut record = [0xffu8; 0x44];
+            for (n, at) in BAKE_RECORD_INDICES.into_iter().enumerate() {
+                put(&mut record, at, 1000 + 10 * i + n as u32);
+            }
+            if i == 3 {
+                put(&mut record, 0, 100);
+            }
+            Some(record)
+        };
+        let (named, records) = bake_named(&constants, 9, record);
+        assert_eq!(records, (2, 3), "two records walked, and the one after them looked at");
+        let mut expected: Vec<u32> = (100..105).collect();
+        expected.extend((1020..1025).chain(1031..1035).chain(1040..1045));
+        assert_eq!(named, expected);
+        // The buffer ends with record 3: the one after is not there.
+        assert_eq!(bake_named(&constants, 4, record).1, (2, 2));
+        // A record that cannot be read ends the walk.
+        let (named, records) = bake_named(&constants, 9, |i| if i == 3 { None } else { record(i) });
+        assert_eq!(records, (2, 1));
+        assert!(named.contains(&1024) && !named.contains(&1040));
+        // No records at all: the constants' own.
+        put(&mut constants, 0x7c, 2);
+        assert_eq!(bake_named(&constants, 0, record), ((100..105).collect(), (0, 0)));
     }
 }
 

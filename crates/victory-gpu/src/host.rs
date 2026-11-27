@@ -9553,6 +9553,25 @@ impl Meter {
                     );
                 }
             }
+            // Decoration bake draws and their own textures
+            // (`crate::draw::State::bake_sources_pass`, fxceless #1264).
+            if crate::draw::bake_sources_on() {
+                let [draws, waiting, uploaded, bytes, capped, wrong] =
+                    [0, 1, 2, 3, 4, 5].map(|i| crate::draw::BAKE_SOURCES[i].swap(0, Ordering::Relaxed));
+                if draws > 0 {
+                    tracing::info!(
+                        "decoration bake draws per frame (VICTORY_BAKE_SOURCES): {:.1} met, their own textures {:.1} waiting at \
+                         the draw, {:.1} uploaded before it ({:.2} MB); {:.2} draws stopped at VICTORY_BAKE_SOURCES_MB; \
+                         {:.1} textures still sampled wrong after (in all over {frames:.0} frames: {draws} draws, {uploaded} uploads, {wrong} wrong)",
+                        draws as f64 / frames,
+                        waiting as f64 / frames,
+                        uploaded as f64 / frames,
+                        bytes as f64 / 1e6 / frames,
+                        capped as f64 / frames,
+                        wrong as f64 / frames
+                    );
+                }
+            }
             {
                 let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if copies > 0.0 {

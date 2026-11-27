@@ -1250,7 +1250,7 @@ mod host {
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
+    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back` (`Backspace`), `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
@@ -1262,7 +1262,7 @@ mod host {
                     "Enter" => 0x0D,
                     "Esc" => 0x1B,
                     "Tab" => 0x09,
-                    "Back" => 0x08,
+                    "Back" | "Backspace" => 0x08,
                     "Up" => 0x26,
                     "Down" => 0x28,
                     "Left" => 0x25,
@@ -1270,7 +1270,10 @@ mod host {
                     k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
                         k.as_bytes()[0].to_ascii_uppercase()
                     }
-                    _ => return None,
+                    other => {
+                        tracing::warn!(entry, "VICTORY_KEYS: no such key, left out: {other:?}");
+                        return None;
+                    }
                 };
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {

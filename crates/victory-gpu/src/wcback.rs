@@ -140,6 +140,40 @@ fn note_left(from: usize, to: usize) {
     left.insert(from, to);
 }
 
+/// Bytes of title memory sent up whole over memory whose shaders' bytes
+/// were left on the card ([`sent_over`]).
+static SENT_OVER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Title memory `[start, start + len)` goes up whole to a copy: what of it
+/// lies where shaders' bytes were left on the card is counted (it would
+/// put older bytes over theirs).
+pub(crate) fn sent_over(start: usize, len: usize) {
+    if mode() == 0 || len == 0 {
+        return;
+    }
+    let over = overlap(start, start.saturating_add(len));
+    if over == 0 {
+        return;
+    }
+    let n = SENT_OVER[0].fetch_add(1, Relaxed) + 1;
+    let bytes = SENT_OVER[1].fetch_add(over as u64, Relaxed) + over as u64;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            len,
+            over,
+            "VICTORY_SKIP_WC_BACK: {n} whole sends so far over memory whose shaders' bytes were left on the card ({} KB of it)",
+            bytes >> 10
+        );
+    }
+}
+
+/// Bytes of `[start, end)` that lie where shaders' bytes were left.
+fn overlap(start: usize, end: usize) -> usize {
+    let left = LEFT_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    left.range(..end).rev().take_while(|&(_, &b)| b > start).map(|(&a, &b)| b.min(end) - a.max(start)).sum()
+}
+
 /// A new copy of title memory `[start, start + len)` is made, from title
 /// memory: what of it lies where shaders' bytes were left on the card is
 /// counted (with `VICTORY_SKIP_WC_BACK=1` it starts from older bytes there).
@@ -147,11 +181,7 @@ pub(crate) fn made_over(start: usize, len: usize) {
     if mode() == 0 || len == 0 {
         return;
     }
-    let end = start.saturating_add(len);
-    let over: usize = {
-        let left = LEFT_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        left.range(..end).rev().take_while(|&(_, &b)| b > start).map(|(&a, &b)| b.min(end) - a.max(start)).sum()
-    };
+    let over = overlap(start, start.saturating_add(len));
     if over == 0 {
         return;
     }

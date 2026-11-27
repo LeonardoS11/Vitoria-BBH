@@ -4187,6 +4187,13 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
+        // Pages never taken go up whole, from title memory: where shaders'
+        // bytes were left on the card, older ones (counted, `crate::wcback`).
+        for &(a, b, known) in &runs {
+            if !known {
+                crate::wcback::sent_over(a, b - a);
+            }
+        }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
         if crate::watch::light() {

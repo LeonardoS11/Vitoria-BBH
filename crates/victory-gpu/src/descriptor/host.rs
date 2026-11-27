@@ -3232,7 +3232,7 @@ impl HostHeap {
             let first = offset / 4;
             // The constant buffer's rounded size may reach past the buffer's
             // end: the view stops there, as `constant_raw_at`'s does (mgrein
-            // 9849f04: a raw view past the end lost an RTX 4070, 877d5b4).
+            // 9849f04: a raw view past the end: device removed on an RTX 4070, 877d5b4).
             let elements = (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,

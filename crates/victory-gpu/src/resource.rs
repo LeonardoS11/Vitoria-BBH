@@ -2158,6 +2158,11 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // No longer a use to age: the sweep's `used == 0` skips it
+                // from now on, where it went over it again every sweep and
+                // the sweep grew with the session (3 ms at a minute, 14 ms at
+                // 30: trustno1 64d4931).
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None

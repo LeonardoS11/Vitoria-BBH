@@ -32,6 +32,24 @@ pub(crate) fn frame() {
     let refused = crate::descriptor::host::DYNAMIC_REFUSED.load(Relaxed);
     let [budget, used, shared, _] = crate::host::host().and_then(|h| h.video_memory()).unwrap_or([0; 4]);
     let mb = |b: u64| b >> 20;
+    // Host copies of textures the title fills: alive and bytes; let go as
+    // idle since the start and bytes; made again after that and bytes.
+    let k: Vec<u64> = crate::resource::KINDS.iter().map(|v| v.load(Relaxed)).collect();
+    static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let let_go = k[2] - BEFORE[0].swap(k[2], Relaxed);
+    let again = k[4] - BEFORE[1].swap(k[4], Relaxed);
+    let [host_textures, host_bytes] = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
+    let [queued, due, away, partly, oldest] = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Relaxed));
+    tracing::info!(
+        "levels at minute {minute}, textures: host copies the title fills {} alive {} MB, in the minute {let_go} let go as idle          and {again} made again (since the start {} let go {} MB, {} made again {} MB); host textures {host_textures} alive {} MB;          textures picked by index: {queued} slots, {due} due (the oldest {oldest} frames), {away} waiting for their memory,          {partly} uploaded in part",
+        k[0],
+        mb(k[1]),
+        k[2],
+        mb(k[3]),
+        k[4],
+        mb(k[5]),
+        mb(host_bytes)
+    );
     tracing::info!(
         "levels at minute {minute} ({} frames): dynamic slots {} free of {} (fewest in the minute {}), {refused} tables refused          since the start; the card's memory {} MB in use of a budget of {} MB, the PC's shared memory {} MB in use;          the process's private memory {} MB",
         FRAMES.swap(0, Relaxed),

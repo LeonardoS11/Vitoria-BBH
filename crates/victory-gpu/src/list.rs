@@ -306,8 +306,8 @@ fn pools() -> bool {
 }
 
 /// Whether a new title list takes a host list from the pool, as one
-/// submitted does (on by default; `VICTORY_LIST_CREATE_POOL=0`: a new one,
-/// as before; avatarmanz #457).
+/// submitted does (`VICTORY_LIST_CREATE_POOL=1`; off by default: no gain on
+/// pc-amigo1, 41.3 against 40.8 ms; avatarmanz #457).
 #[cfg(windows)]
 fn pool_on_create() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -315,7 +315,7 @@ fn pool_on_create() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_CREATE_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_CREATE_POOL").is_some_and(|v| v == "1"))
 }
 
 /// Whether pooled host lists wait closed (on by default;

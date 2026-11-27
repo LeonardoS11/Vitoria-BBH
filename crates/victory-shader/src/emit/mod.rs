@@ -184,6 +184,15 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Whether the two host waves of a split console wave meet only between LDS
+/// accesses of which one writes, instead of before every access
+/// (`VICTORY_LDS_FEWER_MEETS=1`; off by default). Part of the translation:
+/// the shader cache keys on it.
+pub fn lds_fewer_meets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FEWER_MEETS").is_some_and(|v| v == "1"))
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.

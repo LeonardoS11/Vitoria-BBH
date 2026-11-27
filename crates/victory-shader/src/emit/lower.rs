@@ -333,6 +333,9 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds` and [`super::lds_fewer_meets`]: the IR block of the last LDS access,
+    /// and whether this host wave read or wrote LDS since the waves last met there.
+    lds_since: (usize, bool, bool),
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1062,6 +1065,17 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
 /// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
+/// Whether an LDS instruction reads, writes (or both: atomics, appends and anything else).
+fn lds_kind(name: &str) -> (bool, bool) {
+    if name.starts_with("ds_read") || name.starts_with("ds_load") {
+        (true, false)
+    } else if name.starts_with("ds_write") || name.starts_with("ds_store") {
+        (false, true)
+    } else {
+        (true, true)
+    }
+}
+
 fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
@@ -2124,6 +2138,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_since: (usize::MAX, true, true),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -5939,10 +5954,25 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
             // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            // half wrote is visible, and what it still reads is not overwritten. With
+            // `VICTORY_LDS_FEWER_MEETS=1` only where order matters: between two accesses of
+            // which one writes (two reads in a row need no meeting), within one IR block (at a
+            // block's first access they always meet: another way may have led there).
+            let (reads, writes) = lds_kind(name);
+            let (at, read_since, wrote_since) = self.lds_since;
+            let meet = !super::lds_fewer_meets() || at != b || wrote_since || writes && read_since;
+            if meet {
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.lds_since = (b, false, false);
+            }
+            self.lds_since.1 |= reads;
+            self.lds_since.2 |= writes;
+        }
+        if name == "s_barrier" {
+            // the next LDS access meets again, as after any other way in
+            self.lds_since = (usize::MAX, true, true);
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is

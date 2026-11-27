@@ -457,7 +457,7 @@ fn system_heap() -> bool {
         _ => {
             let mut value = [0u16; 4];
             const NAME: [u16; 20] = {
-                let text = b"VICTORY_SYSTEM_HEAP ";
+                let text = b"VICTORY_SYSTEM_HEAP\0";
                 let mut out = [0u16; 20];
                 let mut i = 0;
                 while i < 20 {

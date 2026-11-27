@@ -71,6 +71,9 @@ pub(crate) fn skip(from: usize, to: usize, copy: u64) -> bool {
     let combined = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).range(..to).next_back().is_some_and(
         |(&base, &(len, protect))| base <= from && protect & WRITE_COMBINED != 0 && base.checked_add(len).is_some_and(|end| to <= end),
     );
+    if combined {
+        note_left(from, to);
+    }
     let counter = if combined { &LEFT } else { &FETCHED };
     let n = counter[0].fetch_add(1, Relaxed) + 1;
     counter[1].fetch_add((to - from) as u64, Relaxed);
@@ -114,4 +117,53 @@ pub(crate) fn uncompared(copy: u64, ranges: &[(usize, usize)]) -> bool {
         }
     }
     all
+}
+
+/// Title memory whose newest bytes were (or, counting, would have been)
+/// left on the card: start to end, joined where they touch.
+static LEFT_RANGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Copies made over such memory, and their bytes over it: they start from
+/// title memory, which is older there than the card ([`made_over`]).
+static MADE_OVER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn note_left(from: usize, to: usize) {
+    let mut left = LEFT_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut from, mut to) = (from, to);
+    // Join with what touches it on either side.
+    let touching: Vec<(usize, usize)> = left.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
+    for (a, b) in touching {
+        left.remove(&a);
+        from = from.min(a);
+        to = to.max(b);
+    }
+    left.insert(from, to);
+}
+
+/// A new copy of title memory `[start, start + len)` is made, from title
+/// memory: what of it lies where shaders' bytes were left on the card is
+/// counted (with `VICTORY_SKIP_WC_BACK=1` it starts from older bytes there).
+pub(crate) fn made_over(start: usize, len: usize) {
+    if mode() == 0 || len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let over: usize = {
+        let left = LEFT_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        left.range(..end).rev().take_while(|&(_, &b)| b > start).map(|(&a, &b)| b.min(end) - a.max(start)).sum()
+    };
+    if over == 0 {
+        return;
+    }
+    let n = MADE_OVER[0].fetch_add(1, Relaxed) + 1;
+    let bytes = MADE_OVER[1].fetch_add(over as u64, Relaxed) + over as u64;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            len,
+            over,
+            "VICTORY_SKIP_WC_BACK: {n} copies made so far over memory whose shaders' bytes were left on the card ({} MB of it)",
+            bytes >> 20
+        );
+    }
 }

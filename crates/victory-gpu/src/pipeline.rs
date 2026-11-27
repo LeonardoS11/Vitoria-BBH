@@ -509,11 +509,15 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         // `rt_off`: the list of `scripts/rt_off_hashes.txt`, built in (the
-        // test kit passes values of 256 characters at most).
-        let value = if value.trim() == "rt_off" {
-            include_str!("../../../scripts/rt_off_hashes.txt").to_owned()
-        } else {
-            value
+        // test kit passes values of 256 characters at most); `rt_off,<hash>..`
+        // adds hashes to it.
+        let rt_off = include_str!("../../../scripts/rt_off_hashes.txt").trim();
+        let value = match value.trim() {
+            "rt_off" => rt_off.to_owned(),
+            v => match v.strip_prefix("rt_off,") {
+                Some(more) => format!("{rt_off},{more}"),
+                None => value,
+            },
         };
         let hashes: std::collections::HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
         if !hashes.is_empty() {

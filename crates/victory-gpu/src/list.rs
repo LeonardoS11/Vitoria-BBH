@@ -207,22 +207,50 @@ pub(crate) struct Detached {
 /// are not read again. Held with the lists, about six frames of tables held
 /// the 2^18 dynamic slots of an NVIDIA host (239,000 taken, 38,000 a frame;
 /// run ds-4) and 2,200 tables a frame were refused.
+/// `VICTORY_EARLY_TABLES=<k>` (off by default; `1`: at the landing): a
+/// flight's slots go back once `k - 1` more flights have landed after it.
+/// With 1 (avatarmanz #237 as it came) the dining hall of the prologue went
+/// from up to 2,068 tables refused a frame to none (z8, run ZE, 26/11), but
+/// a guard's forearms showed coloured blocks: slots read again after their
+/// flight landed, by what is not known yet; a larger `k` says whether it is
+/// a matter of time.
 #[cfg(windows)]
-fn early_tables() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_TABLES").is_some_and(|v| v == "1"))
+fn early_tables() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("VICTORY_EARLY_TABLES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// The flights landed whose slots wait ([`early_tables`] above 1).
+#[cfg(windows)]
+static WAITING: std::sync::Mutex<std::collections::VecDeque<Vec<crate::draw::State>>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
 /// A flight has landed: with [`early_tables`], its lists' descriptor table
-/// slots go back now.
+/// slots go back now, or after `k - 1` more landings.
 #[cfg(windows)]
 pub(crate) fn tables_early(lists: &mut [Detached]) {
-    if !early_tables() {
+    let k = early_tables();
+    if k == 0 {
         return;
     }
-    for list in lists {
-        list._state.tables_done();
+    if k == 1 {
+        for list in lists {
+            list._state.tables_done();
+        }
+        return;
     }
+    let states: Vec<crate::draw::State> = lists.iter_mut().map(|l| std::mem::take(&mut l._state)).collect();
+    let gone = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push_back(states);
+        let mut gone = Vec::new();
+        while waiting.len() > k - 1 {
+            gone.extend(waiting.pop_front());
+        }
+        gone
+    };
+    // Dropped: their slots go back (`State`'s drop).
+    drop(gone);
 }
 
 #[cfg(windows)]

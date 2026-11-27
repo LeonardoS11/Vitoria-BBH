@@ -29,6 +29,8 @@ mod capture;
 mod compose;
 #[cfg(windows)]
 pub(crate) mod critical;
+#[cfg(windows)]
+mod levels;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

@@ -847,6 +847,21 @@ pub(crate) fn lent_heap() -> Option<usize> {
         .map(|(h, _)| h)
 }
 
+/// The dynamic slots of the host heap behind the title's largest view heap:
+/// free now, and how many (for the levels line).
+#[cfg(windows)]
+pub(crate) fn dynamic_levels() -> Option<(u32, u32)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, h)| unsafe { &*(h as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .max_by_key(|heap| heap.desc.count)
+        .and_then(|heap| heap.host())
+        .map(|host| host.dynamic_levels())
+}
+
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
 /// until `f` is done.
 #[cfg(windows)]

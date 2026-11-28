@@ -1123,7 +1123,7 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, {} run again unreset and left out as \
+         made by the host, {} preludes made for them ({} alive, VICTORY_PRELUDE_POOL), {} run again unreset and left out as \
          empty, private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
@@ -1136,6 +1136,7 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        crate::host::PRELUDES_ALIVE.load(Relaxed),
         crate::host::stale_skips(),
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),

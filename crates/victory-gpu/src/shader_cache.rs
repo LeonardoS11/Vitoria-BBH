@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
             // The water light's tile lists a slot a lane (fxceless cd93552).
             "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_LDS_FEWER_MEETS",
+            // The loop latch in its lane region and global stores fencing
+            // UAVs at s_barrier (trustno1 #894, off).
+            "VICTORY_LOOP_LATCH_FIX",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

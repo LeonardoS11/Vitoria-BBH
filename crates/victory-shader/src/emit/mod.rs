@@ -201,6 +201,29 @@ pub fn lds_fewer_meets() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FEWER_MEETS").is_some_and(|v| v == "1"))
 }
 
+/// Two translator fixes of trustno1 #894 (72883f5), by hand
+/// (`VICTORY_LOOP_LATCH_FIX=1`; off by default, and then the DXIL is as
+/// before). Part of the translation: the shader cache keys on it.
+/// - A per-lane branch that closes a loop (the code leads back to it) is in
+///   its own region: a lane that left the loop does not run it again, so no
+///   group barrier stands in a loop only some lanes run (a TDR, 0x887A0005).
+/// - A program that writes title memory through `global_store` or
+///   `global_atomic` writes UAVs: its `s_barrier` gets the global UAV fence.
+pub fn loop_latch_fix() -> bool {
+    #[cfg(test)]
+    if LOOP_LATCH_FIX_FORCED.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_LATCH_FIX").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`loop_latch_fix`] on for this test thread whatever the environment.
+    pub(crate) static LOOP_LATCH_FIX_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.

@@ -453,6 +453,13 @@ pub(crate) fn before_sync() {
     }
 }
 
+/// [`before_sync`], waiting at most `most` (if any). Whether the line got
+/// there (with no line, it is there).
+#[cfg(windows)]
+fn before_sync_for(most: Option<std::time::Duration>) -> bool {
+    !behind::on() || behind::drain_for(most)
+}
+
 /// Whether submissions go into the line of a thread of ours ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn line_on() -> bool {
@@ -1208,6 +1215,28 @@ fn remap_sync() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_none_or(|v| v != "0"))
 }
 
+/// How long [`copy_page_mappings`] waits for the queues' lines at most
+/// (`VICTORY_REMAP_SYNC_MS=<ms>`; unset: for as long as it takes). The
+/// streaming thread waited up to ~80 ms a call in the city, the pages the
+/// title maps coming late. Not before the world is drawn, nor in its first
+/// `VICTORY_REMAP_SYNC_FULL_S` seconds (default 20): the entry, where the
+/// card was lost without the wait.
+#[cfg(windows)]
+fn remap_sync_most() -> Option<std::time::Duration> {
+    use std::time::Duration;
+    static MOST: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    static FULL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    let most = (*MOST.get_or_init(|| {
+        let ms = std::env::var("VICTORY_REMAP_SYNC_MS").ok()?.trim().parse::<f64>().ok()?;
+        (ms.is_finite() && ms >= 0.0).then(|| Duration::from_secs_f64(ms / 1e3))
+    }))?;
+    let full = *FULL.get_or_init(|| {
+        let s = std::env::var("VICTORY_REMAP_SYNC_FULL_S").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        Duration::from_secs_f64(s.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(20.0))
+    });
+    crate::frame::world_since().is_some_and(|t| t >= full).then_some(most)
+}
+
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1230,10 +1259,13 @@ extern "system" fn copy_page_mappings(
     // thread. Without it the host device was lost at the open world's entry
     // (removal reason: hung) in 34 of 115 entries, with it in none of 28
     // (Steenax6 9e7edae, df2c40c; ~10 ms a frame in the first 15 s of the
-    // world). `VICTORY_REMAP_SYNC=0`: not, as before.
+    // world). `VICTORY_REMAP_SYNC=0`: not, as before. `VICTORY_REMAP_SYNC_MS`:
+    // for so long at most ([`remap_sync_most`]).
     #[cfg(windows)]
     if remap_sync() {
-        before_sync();
+        let most = remap_sync_most();
+        let done = before_sync_for(most);
+        stat.sync(most.is_some(), done);
     }
     stat.took(crate::pagemap::Part::Sync);
     stat.took(crate::pagemap::Part::Land);

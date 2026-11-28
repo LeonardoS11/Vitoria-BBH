@@ -141,12 +141,13 @@ Para ninguém repetir o trabalho. Todos medidos por nós em NVIDIA:
 | Ramo | O que é |
 |---|---|
 | `main` | `zig/base` + este README |
-| `zig/base` | base de trabalho: correções de imagem e otimizações já medidas |
-| `dlss/base` | base + DLSS, geração de quadros da NVIDIA e FSR 3, tudo desligado por padrão |
-| `fix/base` | correções gráficas e de estabilidade em andamento |
-| `pre/kbm` | mouse e teclado, opcional (`VICTORY_MNK_BINDINGS`) |
+| `zig/base` | a build única: correções de imagem, otimizações, DLSS e geração de quadros (NVIDIA e FSR 3) e mouse e teclado. Tudo que é opcional vem desligado por padrão |
+| `kit` | scripts do kit de testes e do launcher |
+| `dlss/base`, `fix/base`, `pre/kbm` | ramos de trabalho antigos, já incorporados à `zig/base` |
 
-Os ramos fora do `main` são trabalho em andamento e podem mudar sem aviso.
+Mouse e teclado: `VICTORY_MNK_BINDINGS=<arquivo de teclas>`. O mouse gira a
+câmera; `F` entra no carro e troca para as teclas de veículo (`W`/`S` aceleram e
+freiam); as teclas e a velocidade da câmera ficam num arquivo `.ini` comentado.
 
 ## Como compilar e rodar
 

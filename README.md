@@ -19,6 +19,13 @@ Para jogar ou ajudar nas medições sem compilar nada:
 2. Extraia numa pasta de um SSD e abra o `launcher.cmd`.
 3. Na primeira vez o launcher pede a pasta da **sua** cópia do jogo.
 
+**Antes de baixar, veja se o seu PC dá conta.** Tudo o que medimos foi em
+placas NVIDIA RTX com **8 GB ou mais** e PCs com **32 GB de RAM**. Abaixo disso
+ainda não funciona direito: o primeiro PC público que testou, uma RTX 2060 de
+6 GB com 16 GB de RAM, ficou em 2 fps e o jogo fechou sozinho em pouco mais de
+dois minutos. Estamos trabalhando num perfil de pouca memória; por enquanto,
+nesses PCs o kit serve para nos mandar essa medição, não para jogar.
+
 O launcher tem quatro abas:
 
 | Aba | Para quê |

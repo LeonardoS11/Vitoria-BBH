@@ -6843,7 +6843,7 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::sized();
+        let mut batch = Batch::reused();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -9288,6 +9288,84 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         BATCH_INDEX.held(self.most.max(self.index.len()));
+        if batch_keep() {
+            self.keep_spare();
+        }
+    }
+}
+
+// (`VICTORY_BATCH_KEEP=1`, off by default; trustno1 19720fe by way of
+// OP-lite e5e7120) The last submission's [`Batch`] on this thread, emptied,
+// with the room its tables and lists grew to: each submission (some 28 a
+// frame) made them anew, hash tables rehashed as they grew. Exact: every
+// field is emptied.
+thread_local! {
+    static SPARE_BATCH: std::cell::RefCell<Option<Batch>> = const { std::cell::RefCell::new(None) };
+}
+
+fn batch_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Submissions whose [`Batch`] was this thread's kept one, since the start.
+static BATCHES_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`BATCHES_KEPT`] for the frame-rate line.
+fn batch_keep_line(frames: f64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = BATCHES_KEPT.load(Ordering::Relaxed);
+    let then = LAST.swap(now, Ordering::Relaxed);
+    if now != then {
+        tracing::info!(
+            "submissions per frame whose batch was the thread's kept one (VICTORY_BATCH_KEEP=1): {:.1}",
+            (now - then) as f64 / frames
+        );
+    }
+}
+
+impl Batch {
+    /// This thread's last one, emptied ([`SPARE_BATCH`]), or a new one
+    /// ([`Batch::sized`]).
+    fn reused() -> Batch {
+        if batch_keep()
+            && let Some(batch) = SPARE_BATCH.try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten()
+        {
+            BATCHES_KEPT.fetch_add(1, Ordering::Relaxed);
+            return batch;
+        }
+        Batch::sized()
+    }
+
+    /// Its tables and lists, emptied with their room kept, go to this
+    /// thread's [`SPARE_BATCH`] if that holds none (on its drop).
+    fn keep_spare(&mut self) {
+        let _ = SPARE_BATCH.try_with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return;
+            };
+            if slot.is_some() {
+                return;
+            }
+            self.refreshes.clear();
+            self.index.clear();
+            self.textures.clear();
+            self.due.clear();
+            self.placed.clear();
+            self.fills.clear();
+            self.ahead.clear();
+            *slot = Some(Batch {
+                refreshes: std::mem::take(&mut self.refreshes),
+                index: std::mem::take(&mut self.index),
+                textures: std::mem::take(&mut self.textures),
+                due: std::mem::take(&mut self.due),
+                placed: std::mem::take(&mut self.placed),
+                fills: std::mem::take(&mut self.fills),
+                ahead: std::mem::take(&mut self.ahead),
+                front: false,
+                most: 0,
+            });
+        });
     }
 }
 
@@ -10776,6 +10854,7 @@ impl Meter {
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
+            batch_keep_line(frames);
             #[cfg(feature = "diagnostics")]
             liststamps::line(frames);
             #[cfg(feature = "diagnostics")]

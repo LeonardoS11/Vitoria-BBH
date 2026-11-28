@@ -1634,7 +1634,13 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
         // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
         // 2D MS array, 3D.
         const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
-        (2, USED.get(d[1] as usize).copied())
+        // The title's unordered views of the BC textures it compresses on
+        // the GPU come with the default component mapping in word 2 (no
+        // level is 0x1688), laid out as shader views are: their union, and
+        // so the level, starts at word 4 (`crate::bcuav::shape`).
+        const MAPPING: u32 = 0x1688;
+        let start = if d[1] != 1 && d[2] == MAPPING { 4 } else { 2 };
+        (start, USED.get(d[1] as usize).copied())
     } else {
         // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
         // 2D MS array, 3D, cube, cube array, acceleration structure.
@@ -2039,6 +2045,13 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+        // An unordered 2D view with the component mapping in word 2 (the
+        // title's views of the BC textures it compresses): its level, word
+        // 4, is kept; words 6 on go.
+        let mut uav = [99, 4, 0x1688, 0, 3, 0, 0x55, 0x66, 0x77, 0x88, 0x2000, 0x6, 0, 0, 0, 0];
+        create_placed_uav(null, &resource, &uav, handle);
+        uav[6..10].fill(0);
+        assert_eq!(view(handle), Some(View::Placed(true, resource, uav)));
     }
 
     #[test]

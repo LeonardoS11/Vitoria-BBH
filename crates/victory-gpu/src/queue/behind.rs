@@ -231,19 +231,34 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
+        self.drain_until(None);
+    }
+
+    /// [`Self::drain`], waiting no later than `deadline` (if any). Whether
+    /// the line got there (not: what is left is done later, as before).
+    pub(super) fn drain_until(&self, deadline: Option<Instant>) -> bool {
         let folded: Vec<W::Ask> =
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
         folded.iter().for_each(W::settle);
         let mut state = self.lock();
         if state.items.is_empty() && state.running.is_none() {
-            return;
+            return true;
         }
         state.asked += 1;
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            match deadline {
+                None => state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                        return false;
+                    };
+                    state = self.moved.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
         }
+        true
     }
 
     /// Waits until at most `most` presents are in the line.
@@ -814,13 +829,19 @@ pub(super) fn no_drain_here() {
 /// are, as far as they are free to run. Not on our own thread, which is
 /// inside one of them.
 pub(super) fn drain() {
+    drain_for(None);
+}
+
+/// [`drain`], waiting at most `most` (if any). Whether the line got there.
+pub(super) fn drain_for(most: Option<Duration>) -> bool {
     if OURS.get() {
-        return;
+        return true;
     }
     let began = Instant::now();
-    LANE.drain();
+    let done = LANE.drain_until(most.map(|m| began + m));
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
+    done
 }
 
 /// A submission of `lists` to queue `this`.

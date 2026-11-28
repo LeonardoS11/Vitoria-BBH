@@ -15,7 +15,10 @@ mod on {
     /// call in all, in the queues' work run before it, in the landings, in
     /// the remap, the longest call's microseconds, calls made by the thread
     /// that presents.
-    static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+    /// Then: the longest wait for the queues' work, calls whose wait was
+    /// under 1 ms, 1 to 8, 8 to 33, over 33 ms; calls that waited with a
+    /// bound (`VICTORY_REMAP_SYNC_MS`), and those the bound cut.
+    static COUNTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
     /// The thread that presented last (its number from [`id`]), 0 before the first present.
     static PRESENTING: AtomicU64 = AtomicU64::new(0);
@@ -59,12 +62,21 @@ mod on {
         batches: u64,
         ranges: u64,
         pages: [u64; 4],
+        /// It waited for the queues' work with a bound; the bound cut it.
+        bound: bool,
+        cut: bool,
     }
 
     impl Call {
         pub(crate) fn begin() -> Self {
             let now = Instant::now();
-            Call { began: now, mark: now, parts: [0; 3], batches: 0, ranges: 0, pages: [0; 4] }
+            Call { began: now, mark: now, parts: [0; 3], batches: 0, ranges: 0, pages: [0; 4], bound: false, cut: false }
+        }
+
+        /// It waited for the queues' work, `bound` or not, getting there (`done`) or not.
+        pub(crate) fn sync(&mut self, bound: bool, done: bool) {
+            self.bound = bound;
+            self.cut = !done;
         }
 
         /// What happened since the last mark (or the start) belongs to `part`.
@@ -99,6 +111,17 @@ mod on {
                 COUNTS[8 + k].fetch_add(self.parts[k], Relaxed);
             }
             COUNTS[11].fetch_max(all, Relaxed);
+            let sync = self.parts[0];
+            COUNTS[14].fetch_max(sync, Relaxed);
+            let bucket = match sync {
+                0..1_000 => 15,
+                1_000..8_000 => 16,
+                8_000..33_000 => 17,
+                _ => 18,
+            };
+            COUNTS[bucket].fetch_add(1, Relaxed);
+            COUNTS[19].fetch_add(u64::from(self.bound), Relaxed);
+            COUNTS[20].fetch_add(u64::from(self.cut), Relaxed);
             let me = id();
             if PRESENTING.load(Relaxed) == me {
                 COUNTS[12].fetch_add(1, Relaxed);
@@ -115,7 +138,7 @@ mod on {
 
     /// With the frame line: what the calls did per frame over `frames`.
     pub(crate) fn line(frames: f64) {
-        let c: [u64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+        let c: [u64; 21] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
         let threads = THREADS.lock().map(|mut t| std::mem::take(&mut *t).len()).unwrap_or(0);
         ROUND.fetch_add(1, Relaxed);
         let f = |i: usize| c[i] as f64 / frames;
@@ -140,6 +163,20 @@ mod on {
             c[11] as f64 / 1e3,
             f(12),
         );
+        if c[0] > 0 {
+            tracing::info!(
+                "page-mapping copies' waits for the queues' work since the last line: {} calls, {} under 1 ms, {} of 1-8 ms, \
+                 {} of 8-33 ms, {} over 33 ms, the longest {:.2} ms; {} with a bound, {} cut by it",
+                c[0],
+                c[15],
+                c[16],
+                c[17],
+                c[18],
+                c[14] as f64 / 1e3,
+                c[19],
+                c[20],
+            );
+        }
     }
 }
 
@@ -164,6 +201,8 @@ mod off {
         }
         #[inline(always)]
         pub(crate) fn took(&mut self, _part: Part) {}
+        #[inline(always)]
+        pub(crate) fn sync(&mut self, _bound: bool, _done: bool) {}
         #[inline(always)]
         pub(crate) fn batch(&mut self) {}
         #[inline(always)]

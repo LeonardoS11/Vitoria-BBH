@@ -1713,6 +1713,16 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             slices.push(slice);
         }
     }
+    // Pages the destination shows already (or, unmapping, shows none).
+    let same = if from != 0 {
+        slices.iter().enumerate().filter(|(k, s)| shows_same(&physical, to + k * PAGE, s)).count()
+    } else {
+        (0..len).step_by(PAGE).filter(|k| physical.slice_at(to + k).is_none()).count()
+    };
+    remap_census(from != 0, len / PAGE, same);
+    if skip_same() && same == len / PAGE {
+        return true;
+    }
     unmap(&mut physical, to, len);
     for (k, slice) in slices.into_iter().enumerate() {
         if !map(&mut physical, to + k * PAGE, PAGE, slice) {
@@ -1775,6 +1785,14 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
                 ok = false;
                 continue;
             }
+            let same = match &slice {
+                Some(Some(s)) => shows_same(&physical, to, s),
+                _ => physical.slice_at(to).is_none(),
+            };
+            remap_census(from.is_some(), 1, usize::from(same));
+            if same && skip_same() {
+                continue;
+            }
             touched.insert(to);
             ops.push(Op::new(to, slice.flatten()));
         }
@@ -1782,6 +1800,132 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Destination pages of copies whose sources were found but that are not
+/// done yet ([`map_aliases_later`]), and how many such copies each.
+static PENDING: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+
+/// [`map_aliases`] in two steps (`VICTORY_REMAP_IN_LINE=1`, the GPU side's
+/// queue puts the copy in its line): the source pages are found now, as
+/// the title called, and the destinations changed when what is returned
+/// runs, behind the work the title gave its queues before. `None` (map as
+/// before, now): a range not of whole pages, a source not mapped, or a
+/// source that this copy or one not done yet changes.
+///
+/// shortcut: the title's own mapping calls at a destination of a copy not
+/// done yet are not ordered after it (the title's are on the CPU's time, the
+/// copy on the GPU's, as on the console).
+pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+    let pages: Vec<(usize, Option<usize>)> = ranges
+        .iter()
+        .flat_map(|&(to, from, len)| {
+            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
+        })
+        .collect();
+    if ranges.iter().any(|&(_, _, len)| len as usize % PAGE != 0)
+        || pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0))
+    {
+        return None;
+    }
+    let destinations: std::collections::HashSet<usize> = pages.iter().map(|p| p.0).collect();
+    let resolved: Vec<(usize, Option<Slice>)> = {
+        let physical = physical();
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut resolved = Vec::with_capacity(pages.len());
+        for &(to, from) in &pages {
+            let slice = match from {
+                None => None,
+                Some(from) if destinations.contains(&from) || pending.contains_key(&from) => return None,
+                Some(from) => Some(physical.slice_at(from)?),
+            };
+            resolved.push((to, slice));
+        }
+        for &to in &destinations {
+            *pending.entry(to).or_default() += 1;
+        }
+        resolved
+    };
+    Some(Box::new(move || {
+        let _costed = Costed::begin(None);
+        let mut ok = true;
+        for (to, slice) in &resolved {
+            let _busy = Busy::begin();
+            let mut physical = physical();
+            let _changing = victory_gpu::title_memory_remapping();
+            let same = match slice {
+                Some(s) => shows_same(&physical, *to, s),
+                None => physical.slice_at(*to).is_none(),
+            };
+            remap_census(slice.is_some(), 1, usize::from(same));
+            if same && skip_same() {
+                continue;
+            }
+            unmap(&mut physical, *to, PAGE);
+            if let Some(s) = slice {
+                ok &= map(&mut physical, *to, PAGE, s.clone());
+            }
+        }
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        for to in destinations {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = pending.entry(to) {
+                *e.get_mut() -= 1;
+                if *e.get() == 0 {
+                    e.remove();
+                }
+            }
+        }
+        ok
+    }))
+}
+
+/// Whether the page at `at` shows `slice` already.
+fn shows_same(physical: &Physical, at: usize, slice: &Slice) -> bool {
+    physical.slice_at(at).is_some_and(|s| Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index)
+}
+
+/// Whether a page-mapping copy leaves alone a page that shows what it is
+/// to show already, or that is to be unmapped and shows nothing
+/// (`VICTORY_REMAP_SKIP_SAME=1`; off: unmapped and mapped again, as before).
+/// The bytes are the same physical page's either way; what is skipped is
+/// the unmap, the map and the GPU side's notices of them.
+fn skip_same() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_REMAP_SKIP_SAME").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// The page-mapping copies' pages since the last line: to map, of them
+/// showing that page already; to unmap, of them showing nothing.
+static REMAP_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts `pages` of a copy (`mapping` or unmapping), `same` of them
+/// already as asked; a line every two seconds.
+fn remap_census(mapping: bool, pages: usize, same: usize) {
+    let i = if mapping { 0 } else { 2 };
+    REMAP_PAGES[i].fetch_add(pages as u64, Ordering::Relaxed);
+    REMAP_PAGES[i + 1].fetch_add(same as u64, Ordering::Relaxed);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(was) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(was) < std::time::Duration::from_secs(2) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let n: [u64; 4] = std::array::from_fn(|i| REMAP_PAGES[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "page-mapping copies' pages in {:.1} s: {} to map, {} of them showing that page already; {} to unmap, {} of them showing none{}",
+        now.duration_since(was).as_secs_f64(),
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        if skip_same() { " (those left alone)" } else { "" }
+    );
 }
 
 /// Of `pages` (each address, and the address whose page it is to show, or

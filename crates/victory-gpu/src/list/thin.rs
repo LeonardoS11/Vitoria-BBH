@@ -223,6 +223,18 @@ impl Recording {
         }
     }
 
+    /// [`Self::wait`], no later than `deadline`. Whether it is translated.
+    pub(crate) fn wait_until(&self, deadline: std::time::Instant) -> bool {
+        let mut inner = held(&self.inner);
+        while !self.done() {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) else {
+                return false;
+            };
+            inner = self.moved.wait_timeout(inner, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This

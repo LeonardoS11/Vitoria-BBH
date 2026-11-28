@@ -1257,7 +1257,7 @@ fn remap_sync_most() -> Option<std::time::Duration> {
 }
 
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1271,6 +1271,33 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    #[cfg(windows)]
+    if remap_in_line() {
+        // SAFETY: the title passes `count` batches, each of `count` ranges.
+        let batches = unsafe { page_batches(count, batches) };
+        if let Some(ranges) = page_ranges(&batches, pool, pool_pages) {
+            let apply: Box<dyn FnOnce() + Send> =
+                match crate::resource::later_page_mapper().and_then(|later| later(&ranges)) {
+                    Some(later) => Box::new(move || {
+                        if !later() {
+                            mapping_failed(pool);
+                        }
+                    }),
+                    // Sources found when it is done; still in order.
+                    None => Box::new(move || {
+                        let ok = match crate::resource::many_page_mapper() {
+                            Some(many) => many(&ranges),
+                            None => ranges.iter().all(|&(to, from, len)| map(to, from, len)),
+                        };
+                        if !ok {
+                            mapping_failed(pool);
+                        }
+                    }),
+                };
+            behind::remap_later(this, apply);
+            return S_OK;
+        }
+    }
     // Its cost to the calling thread, by part (diagnostics; Steenax6 4e53ceb).
     let mut stat = crate::pagemap::Call::begin();
     // The console maps the pages behind the work the title sent before it:
@@ -1335,10 +1362,87 @@ extern "system" fn copy_page_mappings(
     stat.took(crate::pagemap::Part::Remap);
     drop(stat);
     if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        mapping_failed(pool);
     }
     S_OK
+}
+
+fn mapping_failed(pool: u64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+}
+
+/// Whether [`copy_page_mappings`] puts the copy in the line instead of
+/// waiting for it (`VICTORY_REMAP_IN_LINE=1`): our thread does it behind
+/// everything the title gave its queues before, before everything after
+/// (as on the console, where the queue runs it in its order); the title's
+/// thread does not wait. The sources are found when the title calls.
+/// Not before the world is drawn nor in its first
+/// `VICTORY_REMAP_SYNC_FULL_S` seconds (the entry: as before); not without
+/// the line.
+#[cfg(windows)]
+fn remap_in_line() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_REMAP_IN_LINE").is_ok_and(|v| v.trim() == "1"));
+    on && remap_sync() && behind::on() && crate::frame::world_since().is_some_and(|t| t >= remap_sync_full())
+}
+
+/// `VICTORY_REMAP_SYNC_FULL_S` (default 20 s).
+#[cfg(windows)]
+fn remap_sync_full() -> std::time::Duration {
+    static FULL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| {
+        let s = std::env::var("VICTORY_REMAP_SYNC_FULL_S").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        std::time::Duration::from_secs_f64(s.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(20.0))
+    })
+}
+
+/// The title's batches of a page-mapping copy.
+///
+/// # Safety
+/// `batches` holds `count` batches (or is null), each with `count` ranges
+/// (or null).
+unsafe fn page_batches<'a>(count: u32, batches: *const PageBatch) -> Vec<(u64, &'a [PageRange])> {
+    if batches.is_null() || count == 0 {
+        return Vec::new();
+    }
+    // SAFETY: as the caller says.
+    let batches = unsafe { std::slice::from_raw_parts(batches, count as usize) };
+    batches
+        .iter()
+        .filter(|b| !b.ranges.is_null())
+        // SAFETY: as the caller says.
+        .map(|b| (b.destination, unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) }))
+        .collect()
+}
+
+/// The `(to, from, len)` of a copy's ranges, page by page where one pool
+/// page is shown at many (kind 1), as [`copy_page_mappings`] maps them;
+/// `None` if a range is not one it would map (out of the pool, an unknown
+/// kind).
+fn page_ranges(batches: &[(u64, &[PageRange])], pool: u64, pool_pages: u32) -> Option<Vec<(u64, u64, u64)>> {
+    let mut out = Vec::new();
+    for &(destination, ranges) in batches {
+        let mut at = destination;
+        for r in ranges {
+            let len = u64::from(r.count) * PAGE;
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool + u64::from(r.start) * PAGE;
+            #[cfg(windows)]
+            if matches!(r.kind, 0..=2) {
+                crate::watch::page_mapping_copied(at, len, r.kind != 2);
+            }
+            match r.kind {
+                0 if inside(r.count) => out.push((at, source, len)),
+                1 if inside(1) => out.extend((0..u64::from(r.count)).map(|k| (at + k * PAGE, source, PAGE))),
+                2 => out.push((at, 0, len)),
+                3 => {}
+                _ => return None,
+            }
+            at += len;
+        }
+    }
+    Some(out)
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

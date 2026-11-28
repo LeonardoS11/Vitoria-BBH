@@ -9,6 +9,34 @@ placas **NVIDIA**.
 ter a sua própria cópia. O projeto não é afiliado nem endossado pela
 desenvolvedora ou pela distribuidora do jogo.
 
+## Jeito fácil: o kit com launcher
+
+Para jogar ou ajudar nas medições sem compilar nada:
+
+1. Baixe o `kit-victory-publico.zip` na página de
+   [releases](https://github.com/LeonardoS11/Vitoria-BBH/releases) e confira o
+   SHA-256 publicado ao lado.
+2. Extraia numa pasta de um SSD e abra o `launcher.cmd`.
+3. Na primeira vez o launcher pede a pasta da **sua** cópia do jogo.
+
+O launcher tem quatro abas:
+
+| Aba | Para quê |
+|---|---|
+| **Jogar** | escolhe o perfil (Series S ou X), ray tracing, escala própria ou DLSS, geração de quadros e som, e abre o jogo. Roda sem rede. |
+| **Entrar na fila de testes** | empresta o PC para rodar medições do projeto enquanto você não joga. Não precisa de convite. A tela de entrada diz o que é enviado: modelo da placa, do processador e da memória, versão do Windows e do driver, números de desempenho e prints da janela do jogo. Nada pessoal. Dá para sair a qualquer momento. |
+| **Multiplayer** | experimental e, por enquanto, só para quem tem convite. É o único modo que usa a rede do jogo. |
+| **Componentes opcionais** | baixa do site oficial do fabricante as DLLs do DLSS (NVIDIA) e do FidelityFX (AMD), depois de você aceitar a licença de cada um. O launcher confere o hash e a assinatura. |
+
+O passo a passo completo, com os problemas comuns, está no
+[COMO-USAR.md](https://github.com/LeonardoS11/Vitoria-BBH/blob/kit/COMO-USAR.md).
+Os scripts do kit ficam no ramo
+[`kit`](https://github.com/LeonardoS11/Vitoria-BBH/tree/kit), para quem quiser
+ler antes de rodar; use sempre o zip do release, que é o pacote assinado.
+
+As medições de quem entra sem convite são tratadas como não verificadas: viram
+estatística por placa e processador, e não decidem sozinhas nenhuma comparação.
+
 ## Objetivo
 
 1. **Imagem correta** no modo história, em NVIDIA.
@@ -37,8 +65,24 @@ valor é a mediana do tempo de quadro em rodadas de 4 a 7 minutos, quase sempre
 | RTX 3060 Ti + Ryzen 7 5700X3D | casa | 60–64 | ~16 |
 | RTX 3080 Ti | interior pequeno (cela) | ~51 | ~20 |
 
-**Cidade, dirigindo:** ainda sem medição controlada. No olho, fica abaixo de
-20 fps numa RTX 3080 Ti. É a cena que importa e é o foco atual.
+**Cidade, ao ar livre, andando** (RTX 3080 Ti, ~5.200 desenhos por quadro). É a
+cena que importa e é o foco atual:
+
+| Build | Mediana | Pior quadro | fps |
+|---|---|---|---|
+| base com as correções de imagem (a que jogamos) | 70,5 ms | 158 ms | ~14 |
+| + `VICTORY_GPU_RO_SKIP=1` | 67,2 ms | 257 ms | ~15 |
+| + lote de CPU em teste (uma rodada) | 55,5 ms | 95 ms | ~18 |
+
+A cidade varia bastante de uma rodada para outra; a última linha ainda precisa
+de repetição.
+
+Na cidade a placa fica parada cerca de um terço do quadro esperando o
+processador. Uma única thread, a que prepara os envios para a placa, trabalha
+~61 ms por quadro. Dentro dela, ~23 ms são conferências do que mudou na memória
+(quase 10 mil por quadro, e mais de 8 mil não acham nada para copiar), e as
+chamadas de remapeamento de páginas esperam 28–33 ms pelas filas, com picos de
+100–150 ms.
 
 Perfil Series X com ray tracing (RTX 5070 Ti, DLSS qualidade): 63–67 ms
 (15–16 fps) no interior pequeno; 70–90 ms na casa, com travadas de 1 a 1,6 s.

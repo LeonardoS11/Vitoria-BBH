@@ -311,6 +311,9 @@ static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// reported shown since its last line (LOCAL).
 static FG_DEBUG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_DEBUG_SHOWN: AtomicU64 = AtomicU64::new(0);
+/// Calls of `slDLSSGGetState` that failed since that line, and the last code.
+static FG_DEBUG_STATE_FAILED: AtomicU64 = AtomicU64::new(0);
+static FG_DEBUG_STATE_CODE: AtomicU32 = AtomicU32::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -1552,6 +1555,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
+        if code != 0 {
+            FG_DEBUG_STATE_FAILED.fetch_add(1, Relaxed);
+            FG_DEBUG_STATE_CODE.store(code as u32, Relaxed);
+            once!(warn, "DLSS Frame Generation: slDLSSGGetState failed: {} ({code})", abi::result_name(code));
+        }
         if code == 0 {
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -1865,6 +1873,8 @@ pub(crate) fn fg_debug(frames: f64, seconds: f64) -> Option<String> {
         shown: FG_DEBUG_SHOWN.swap(0, Relaxed),
         status: FG_STATUS.load(Relaxed),
         stage,
+        state_failed: FG_DEBUG_STATE_FAILED.swap(0, Relaxed),
+        state_code: FG_DEBUG_STATE_CODE.load(Relaxed),
     };
     let (log, caption) = fgdebug::lines(&second)?;
     tracing::info!("{log}");

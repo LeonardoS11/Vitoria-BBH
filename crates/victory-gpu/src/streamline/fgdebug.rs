@@ -5,7 +5,7 @@
 //! One line a second, for tools (the kit reads it), all on one line, keys in
 //! this order, no spaces in a value:
 //!
-//! `FGDEBUG real_fps=19.5 shown_fps=38.9 real_ms=51.3 mult=1.99 fg=on status=0x0 reason=ok`
+//! `FGDEBUG real_fps=19.5 shown_fps=38.9 real_ms=51.3 mult=1.99 fg=on status=0x0 reason=ok presents_on=19 frames_reported=38 state_failed=0`
 //!
 //! - `real_fps`, `real_ms`: the title's frames, counted at our `Present`.
 //! - `shown_fps`: the frames Streamline reports presented (rendered and
@@ -14,6 +14,10 @@
 //! - `fg`: `on` (generated frames were shown), `idle` (set up, nothing
 //!   generated this second), `off` (refused: `reason` says why).
 //! - `status`: the `sl::DLSSGStatus` bits of the last answer.
+//! - `presents_on`: our presents with frame generation switched on;
+//!   `frames_reported`: the frames `slDLSSGGetState` said were presented for
+//!   them; `state_failed`: how many of its calls failed (the last code in
+//!   `reason` then).
 //!
 //! `VICTORY_FG_DEBUG`: 1 on, 0 off; unset, on in builds with `diagnostics`.
 //! Only where `VICTORY_FRAMEGEN` asks for frame generation.
@@ -29,6 +33,9 @@ pub struct Second {
     pub shown: u64,
     pub status: u32,
     pub stage: Stage,
+    /// Calls of `slDLSSGGetState` that failed, and the last code.
+    pub state_failed: u64,
+    pub state_code: u32,
 }
 
 /// How far the setting up of frame generation got.
@@ -54,6 +61,7 @@ pub fn verdict(s: &Second) -> (&'static str, String) {
         Stage::NoDevice => off("device_not_handed_to_streamline"),
         Stage::NoProxy => off("swap_chain_not_proxied"),
         Stage::Ready if s.on == 0 => ("idle", "no_upscaling_in_these_frames".into()),
+        Stage::Ready if s.state_failed > 0 && s.shown == 0 => ("idle", format!("get_state_failed_code_{}", s.state_code)),
         Stage::Ready if s.status != 0 => ("idle", format!("status_{}", status_names(s.status))),
         Stage::Ready if shown(s) < s.real + 0.5 => ("idle", "no_generated_frames_reported".into()),
         Stage::Ready => ("on", "ok".into()),
@@ -99,8 +107,8 @@ pub fn lines(s: &Second) -> Option<(String, String)> {
     let real_ms = s.seconds * 1000.0 / s.real;
     let mult = shown_fps / real_fps;
     let log = format!(
-        "FGDEBUG real_fps={real_fps:.1} shown_fps={shown_fps:.1} real_ms={real_ms:.1} mult={mult:.2} fg={state} status={:#x} reason={reason}",
-        s.status
+        "FGDEBUG real_fps={real_fps:.1} shown_fps={shown_fps:.1} real_ms={real_ms:.1} mult={mult:.2} fg={state} status={:#x} reason={reason} presents_on={} frames_reported={} state_failed={}",
+        s.status, s.on, s.shown, s.state_failed
     );
     let caption = if state == "on" {
         format!(" | FG on: real {real_fps:.0} fps ({real_ms:.1} ms) -> shown {shown_fps:.0} fps (x{mult:.2})")
@@ -124,13 +132,16 @@ mod tests {
     use super::*;
 
     fn second(stage: Stage, real: f64, on: u64, shown: u64, status: u32) -> Second {
-        Second { real, seconds: 1.0, on, shown, status, stage }
+        Second { real, seconds: 1.0, on, shown, status, stage, state_failed: 0, state_code: 0 }
     }
 
     #[test]
     fn running_doubles_the_frames() {
         let (log, caption) = lines(&second(Stage::Ready, 20.0, 20, 40, 0)).unwrap();
-        assert_eq!(log, "FGDEBUG real_fps=20.0 shown_fps=40.0 real_ms=50.0 mult=2.00 fg=on status=0x0 reason=ok");
+        assert_eq!(
+            log,
+            "FGDEBUG real_fps=20.0 shown_fps=40.0 real_ms=50.0 mult=2.00 fg=on status=0x0 reason=ok presents_on=20 frames_reported=40 state_failed=0"
+        );
         assert_eq!(caption, " | FG on: real 20 fps (50.0 ms) -> shown 40 fps (x2.00)");
     }
 
@@ -144,18 +155,20 @@ mod tests {
         ] {
             // (Counters left from before a refusal are not believed.)
             let (log, _) = lines(&second(stage, 30.0, 30, 60, 0)).unwrap();
-            assert_eq!(log, format!("FGDEBUG real_fps=30.0 shown_fps=30.0 real_ms=33.3 mult=1.00 fg=off status=0x0 reason={why}"));
+            assert!(log.starts_with(&format!("FGDEBUG real_fps=30.0 shown_fps=30.0 real_ms=33.3 mult=1.00 fg=off status=0x0 reason={why} ")), "{log}");
         }
     }
 
     #[test]
     fn ready_but_nothing_generated_is_idle() {
         let (log, _) = lines(&second(Stage::Ready, 25.0, 0, 0, 0)).unwrap();
-        assert!(log.ends_with("mult=1.00 fg=idle status=0x0 reason=no_upscaling_in_these_frames"), "{log}");
+        assert!(log.contains("mult=1.00 fg=idle status=0x0 reason=no_upscaling_in_these_frames "), "{log}");
         let (log, _) = lines(&second(Stage::Ready, 25.0, 25, 25, 2)).unwrap();
-        assert!(log.ends_with("mult=1.00 fg=idle status=0x2 reason=status_reflex_not_detected"), "{log}");
+        assert!(log.contains("mult=1.00 fg=idle status=0x2 reason=status_reflex_not_detected "), "{log}");
         let (log, _) = lines(&second(Stage::Ready, 25.0, 25, 25, 0)).unwrap();
-        assert!(log.ends_with("fg=idle status=0x0 reason=no_generated_frames_reported"), "{log}");
+        assert!(log.contains("fg=idle status=0x0 reason=no_generated_frames_reported presents_on=25 frames_reported=25 "), "{log}");
+        let failed = Second { state_failed: 25, state_code: 9, ..second(Stage::Ready, 25.0, 25, 0, 0) };
+        assert!(lines(&failed).unwrap().0.contains("fg=idle status=0x0 reason=get_state_failed_code_9 presents_on=25 frames_reported=0 state_failed=25"));
     }
 
     #[test]

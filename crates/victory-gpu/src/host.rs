@@ -254,22 +254,11 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-/// New memory of the card is mapped into its address space when this
-/// returns: a copy of a few bytes is sent to a queue of ours after the
-/// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
-pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
-    if !wait_resident() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: plain object creation; the objects the list names are kept.
-    unsafe {
-        if aside.is_none() {
+impl Aside {
+    /// The queue, its list (a copy of a few bytes) and its fence.
+    fn make(device: &ID3D12Device) -> windows::core::Result<Aside> {
+        // SAFETY: plain object creation; the objects the list names are kept.
+        unsafe {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                 let mut made: Option<ID3D12Resource> = None;
                 device.CreateCommittedResource(
@@ -301,37 +290,159 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
             list.Close()?;
-            *aside = Some(Aside {
+            Ok(Aside {
                 queue,
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 _keep: (allocator, [from, to]),
-            });
-        }
-        let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            })
         }
     }
+
+    /// Sends the copy and signals the fence after it; whether the fence is
+    /// not there yet (then the event is set for it).
+    fn send(&mut self) -> windows::core::Result<bool> {
+        // SAFETY: the list and its objects are kept; the event is ours.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(self.list.clone())]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value)?;
+            let wait = self.fence.GetCompletedValue() < self.value;
+            if wait {
+                self.fence.SetEventOnCompletion(self.value, self.event)?;
+            }
+            Ok(wait)
+        }
+    }
+}
+
+/// [`Aside`], and with [`mapped_coalesce`] whether a thread is waiting for
+/// a copy sent now, and up to which asking the memory is mapped.
+struct AsideState {
+    aside: Option<Aside>,
+    flushing: bool,
+    done: u64,
+}
+
+static ASIDE: Mutex<AsideState> = Mutex::new(AsideState { aside: None, flushing: false, done: 0 });
+/// Wakes those waiting for a wave of [`mapped`] (with [`mapped_coalesce`]).
+static ASIDE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// With [`mapped_coalesce`]: askings of [`mapped`] so far, and up to which
+/// one the memory is mapped.
+static MAPPED_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAPPED_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_MAPPED_COALESCE=1` (off by default): callers of [`mapped`] at
+/// the same time share one wait on the copy queue's fence. A copy sent
+/// after an asking covers it; those that ask while one is in the air wait
+/// for it, and one of them sends the next (CHECK6960 4d51f6b).
+fn mapped_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_MAPPED_COALESCE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("callers waiting for new card memory share fence waits (VICTORY_MAPPED_COALESCE=1)");
+        }
+        on
+    })
+}
+
+/// New memory of the card is mapped into its address space when this
+/// returns: a copy of a few bytes is sent to a queue of ours after the
+/// memory was made, which the system starts only when all mappings asked
+/// for so far are done, and waited for. (`MakeResident` came back before
+/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
+/// path: a tenth of a millisecond to some.
+pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if !wait_resident() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let coalesce = mapped_coalesce();
+    let waited = if coalesce {
+        mapped_shared(device)?
+    } else {
+        let mut state = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.aside.is_none() {
+            state.aside = Some(Aside::make(device)?);
+        }
+        let Some(a) = state.aside.as_mut() else { return Ok(()) };
+        if a.send()? {
+            // SAFETY: the event is ours, waited on under the lock.
+            unsafe { WaitForSingleObject(a.event, INFINITE) };
+        }
+        true
+    };
     let us = started.elapsed().as_micros() as u64;
-    MAPPED[0].fetch_add(1, Ordering::Relaxed);
+    if waited {
+        MAPPED[0].fetch_add(1, Ordering::Relaxed);
+    }
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
     let n = MAPPED[0].load(Ordering::Relaxed);
-    if n == 1 || n.is_multiple_of(200) {
+    if waited && (n == 1 || n.is_multiple_of(200)) {
+        let what = if coalesce { "fence waves" } else { "times" };
         tracing::info!(
-            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new card memory waited for until it is mapped (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} {what}, {:.1} ms, the longest {:.1} ms",
             MAPPED[1].load(Ordering::Relaxed) as f64 / 1000.0,
             MAPPED[2].load(Ordering::Relaxed) as f64 / 1000.0
         );
     }
     Ok(())
+}
+
+/// [`mapped`] with [`mapped_coalesce`]: whether this caller sent and waited
+/// for a copy (else one sent after its asking was waited for by another).
+fn mapped_shared(device: &ID3D12Device) -> windows::core::Result<bool> {
+    // After the caller's memory was made: a copy sent after this covers it.
+    let want = MAPPED_ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+    if MAPPED_DONE.load(Ordering::Acquire) >= want {
+        return Ok(false);
+    }
+    /// Ends a wave, waited for or not, and wakes the others.
+    struct Wave {
+        upto: u64,
+        done: bool,
+    }
+    impl Drop for Wave {
+        fn drop(&mut self) {
+            let mut state = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+            if self.done && self.upto > state.done {
+                state.done = self.upto;
+                MAPPED_DONE.store(state.done, Ordering::Release);
+            }
+            state.flushing = false;
+            ASIDE_DONE.notify_all();
+        }
+    }
+    let mut state = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    while state.done < want {
+        if state.flushing {
+            state = ASIDE_DONE.wait(state).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if state.aside.is_none() {
+            state.aside = Some(Aside::make(device)?);
+        }
+        // Every asking up to here came after its memory was made.
+        let upto = MAPPED_ASKED.load(Ordering::SeqCst);
+        let Some(a) = state.aside.as_mut() else { return Ok(false) };
+        let wait = a.send()?;
+        let event = a.event;
+        state.flushing = true;
+        drop(state);
+        let mut wave = Wave { upto, done: false };
+        if wait {
+            // SAFETY: while `flushing` no other thread sends or sets the event.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+        }
+        wave.done = true;
+        drop(wave);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Times, microseconds and the longest of [`mapped`].

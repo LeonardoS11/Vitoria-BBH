@@ -1053,7 +1053,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1113,27 +1113,95 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
+    by_resource: FastMap<usize, std::collections::BTreeSet<u32>>,
     free: Vec<u32>,
+}
+
+/// A fast 64-bit hasher, not cryptographic, for the maps of [`Views`] and
+/// [`ViewShapes`] (a lookup in a hash map instead of a walk down a tree
+/// under the lock; no crate for it). From trustno1 #666 (9a8249b): the
+/// wait for the views' lock went from 38.3 to 18.4 ms every 5 s there.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes(c.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+/// The shapes of views of placed memory, only ever added to, under their
+/// own lock: the lookup of a placed view's shape (on every recording
+/// thread) does not wait behind a new table entry or a released resource
+/// holding [`VIEWS`] alone. Lock order: [`VIEWS`], then this; nothing takes
+/// this and then [`VIEWS`].
+struct ViewShapes {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: FastMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-});
+/// world. Readers share it; only a view not seen before (a new table entry)
+/// and a released resource take it alone.
+static VIEWS: std::sync::OnceLock<std::sync::RwLock<Views>> = std::sync::OnceLock::new();
+
+/// See [`ViewShapes`].
+static VIEW_SHAPES: std::sync::OnceLock<std::sync::RwLock<ViewShapes>> = std::sync::OnceLock::new();
+
+#[inline]
+fn views_lock() -> &'static std::sync::RwLock<Views> {
+    VIEWS.get_or_init(|| {
+        std::sync::RwLock::new(Views {
+            list: Vec::new(),
+            index: FastMap::default(),
+            by_resource: FastMap::default(),
+            free: Vec::new(),
+        })
+    })
+}
+
+#[inline]
+fn shapes_lock() -> &'static std::sync::RwLock<ViewShapes> {
+    VIEW_SHAPES.get_or_init(|| {
+        std::sync::RwLock::new(ViewShapes {
+            shapes: Vec::new(),
+            shape_index: FastMap::default(),
+        })
+    })
+}
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1225,7 +1293,7 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
-impl Views {
+impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
@@ -1252,7 +1320,9 @@ impl Views {
         desc[12..].copy_from_slice(&rest[10..]);
         Some(View::Placed(unordered, resource, desc))
     }
+}
 
+impl Views {
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1302,8 +1372,8 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let known = shapes_read().shape_index.get(&shape).copied();
+                    let shape = known.or_else(|| shapes_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1320,12 +1390,64 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
+/// Since the last line, of all threads: the times a lock of the views had
+/// to be waited for, and the nanoseconds waited: [`VIEWS`] shared, alone;
+/// [`VIEW_SHAPES`] shared, alone.
+#[cfg(feature = "diagnostics")]
+static VIEW_WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 4];
+
+/// The lock `tried` did not get at once, taken by `wait`, the wait counted
+/// in [`VIEW_WAITS`]' place `what`.
+#[inline]
+fn view_lock<G>(what: usize, tried: Result<G, std::sync::TryLockError<G>>, wait: impl FnOnce() -> G) -> G {
+    match tried {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let guard = wait();
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                VIEW_WAITS[what][0].fetch_add(1, Relaxed);
+                VIEW_WAITS[what][1].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = what;
+            guard
+        }
+    }
+}
+
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    let lock = views_lock();
+    view_lock(0, lock.try_read(), || lock.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    let lock = views_lock();
+    view_lock(1, lock.try_write(), || lock.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn shapes_read() -> std::sync::RwLockReadGuard<'static, ViewShapes> {
+    let lock = shapes_lock();
+    view_lock(2, lock.try_read(), || lock.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn shapes_write() -> std::sync::RwLockWriteGuard<'static, ViewShapes> {
+    let lock = shapes_lock();
+    view_lock(3, lock.try_write(), || lock.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// [`VIEW_WAITS`], taken, for the log: per frame.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn view_lock_waits(frames: f64) -> String {
+    let of = |what: usize| {
+        let [n, ns] = [0, 1].map(|i| VIEW_WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        format!("{:.1} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
+    };
+    format!("views shared {}, views alone {}, shapes shared {}, shapes alone {}", of(0), of(1), of(2), of(3))
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1340,6 +1462,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
+    let shapes = shapes_read();
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1355,11 +1478,11 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + shapes.shapes.capacity() as u64 * shape
+            + shapes.shape_index.len() as u64 * shape * 3 / 2,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes.shapes.len() as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1497,6 +1620,11 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Most resources released never had a view kept: look shared first,
+    // and take the lock alone only when there is something to free.
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1512,7 +1640,7 @@ pub(crate) fn forget(resource: usize) {
         // other way around). Do not leave its freed index in that resource's
         // reverse index every time a view is recycled.
         for other in view.resources().into_iter().filter(|&r| r != 0 && r != resource) {
-            if let std::collections::btree_map::Entry::Occupied(mut entries) = views.by_resource.entry(other) {
+            if let std::collections::hash_map::Entry::Occupied(mut entries) = views.by_resource.entry(other) {
                 entries.get_mut().remove(&i);
                 if entries.get().is_empty() {
                     entries.remove();
@@ -1535,7 +1663,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => shapes_read().placed_of(i, generation),
         _ => None,
     }
 }
@@ -2146,8 +2274,8 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || shapes_read().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2223,11 +2351,11 @@ mod tests {
             forget(resource);
             assert_eq!(view_at(index, generation), None, "released views go stale");
         }
-        let backlinks = VIEWS.read().unwrap().by_resource.get(&counter).map_or(0, |entries| entries.len());
+        let backlinks = views_read().by_resource.get(&counter).map_or(0, |entries| entries.len());
         assert_eq!(view_at(kept_index, kept_generation), Some(stable));
         forget(counter);
         assert_eq!(view_at(kept_index, kept_generation), None);
-        let kept_backlinks = VIEWS.read().unwrap().by_resource.get(&kept).map_or(0, |entries| entries.len());
+        let kept_backlinks = views_read().by_resource.get(&kept).map_or(0, |entries| entries.len());
         forget(kept);
         assert_eq!(backlinks, 1, "only the surviving view names the counter");
         assert_eq!(kept_backlinks, 0, "the last view leaves no reverse index");
@@ -2241,7 +2369,7 @@ mod tests {
         let [shader_index, shader_generation] = words_for(shader.clone());
         let [uav_index, uav_generation] = words_for(View::Unordered(resource, counter, None));
         forget(counter);
-        let backlinks = VIEWS.read().unwrap().by_resource.get(&resource).map_or(0, |entries| entries.len());
+        let backlinks = views_read().by_resource.get(&resource).map_or(0, |entries| entries.len());
         assert_eq!(view_at(uav_index, uav_generation), None);
         assert_eq!(view_at(shader_index, shader_generation), Some(shader));
         forget(resource);
@@ -2251,7 +2379,7 @@ mod tests {
         let [index, generation] = words_for(View::Unordered(resource, resource, None));
         forget(resource);
         assert_eq!(view_at(index, generation), None);
-        let views = VIEWS.read().unwrap();
+        let views = views_read();
         assert!(!views.by_resource.contains_key(&resource));
     }
 

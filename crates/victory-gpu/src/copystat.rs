@@ -134,8 +134,15 @@ pub(crate) enum C {
     /// Microseconds of the title copies counted in `CopyBytes` (the copy and
     /// fill steps of submissions).
     CopyUs,
+    /// Root signatures set on host lists by draws and dispatches
+    /// (`SetGraphicsRootSignature`, `SetComputeRootSignature`): with
+    /// `VICTORY_ROOT_CACHE` pipelines of one layout share one, and a change
+    /// of pipeline no longer sets it again.
+    RootSetsGraphics,
+    RootSetsCompute,
 }
 const COUNTERS: usize = 80;
+const _: () = assert!((C::RootSetsCompute as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1474,6 +1481,11 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+    );
+    tracing::info!(
+        "host root signatures set per frame: {:.0} graphics, {:.0} compute (VICTORY_ROOT_CACHE shares them)",
+        c[C::RootSetsGraphics as usize],
+        c[C::RootSetsCompute as usize],
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));

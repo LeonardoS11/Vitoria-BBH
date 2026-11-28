@@ -457,18 +457,7 @@ impl HostPipeline {
         }
         let host = host()?;
 
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        // Older runtimes may not recognize OPTIONS19; that means no support.
-        let aniso_point_mip_supported = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool();
+        let aniso_point_mip_supported = super::samplers::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1021,17 +1010,209 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Whether host pipelines with identical root-signature descriptions on the
+/// same device share one `ID3D12RootSignature` and serialized blob
+/// (`VICTORY_ROOT_CACHE=0`: serialize and create a fresh root signature per
+/// pipeline, as before). From trustno1 #891 (a641a14). With the same root
+/// signature between pipelines the lists stop setting it again at each
+/// pipeline change ([`crate::draw`]). The cache is never emptied: after a
+/// lost device it holds the old device's root signatures (not reused, the
+/// key names the device).
+fn root_cache_on() -> bool {
+    crate::toggled!("VICTORY_ROOT_CACHE")
+}
+
+/// Every field of `D3D12_STATIC_SAMPLER_DESC` is encoded into [`root_sig_key`].
+const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
+
+/// Stack-inline word buffer for root-signature cache lookups, avoiding heap
+/// allocation on cache hits.
+struct RootSigKeyBuf {
+    inline: [u32; 256],
+    len: usize,
+    spill: Vec<u32>,
+}
+
+impl RootSigKeyBuf {
+    fn new() -> Self {
+        Self {
+            inline: [0; 256],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, word: u32) {
+        if self.spill.is_empty() {
+            if self.len < self.inline.len() {
+                self.inline[self.len] = word;
+                self.len += 1;
+                return;
+            }
+            self.spill.reserve(self.inline.len() * 2);
+            self.spill.extend_from_slice(&self.inline);
+        }
+        self.spill.push(word);
+    }
+
+    fn extend<const N: usize>(&mut self, words: [u32; N]) {
+        for w in words {
+            self.push(w);
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    fn into_boxed_slice(self) -> Box<[u32]> {
+        if self.spill.is_empty() {
+            self.inline[..self.len].into()
+        } else {
+            self.spill.into_boxed_slice()
+        }
+    }
+}
+
+/// Builds a lossless, self-delimiting key over `device`, `flags`, `params`,
+/// and `samplers` (`None` if a table parameter carries a null range pointer
+/// with a non-zero range count or an unknown parameter type).
+fn root_sig_key(
+    device: &ID3D12Device,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+) -> Option<RootSigKeyBuf> {
+    use windows::core::Interface;
+    let mut key = RootSigKeyBuf::new();
+    let raw = device.as_raw() as usize as u64;
+    key.extend([
+        raw as u32,
+        (raw >> 32) as u32,
+        flags.0 as u32,
+        params.len() as u32,
+    ]);
+    for p in params {
+        key.extend([p.ParameterType.0 as u32, p.ShaderVisibility.0 as u32]);
+        match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                // SAFETY: `ParameterType` selects `Constants`.
+                let c = unsafe { p.Anonymous.Constants };
+                key.extend([c.ShaderRegister, c.RegisterSpace, c.Num32BitValues]);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_CBV
+            | D3D12_ROOT_PARAMETER_TYPE_SRV
+            | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                // SAFETY: `ParameterType` selects `Descriptor`.
+                let d = unsafe { p.Anonymous.Descriptor };
+                key.extend([d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32]);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                // SAFETY: `ParameterType` selects `DescriptorTable`.
+                let t = unsafe { p.Anonymous.DescriptorTable };
+                if t.NumDescriptorRanges > 0 && t.pDescriptorRanges.is_null() {
+                    return None;
+                }
+                key.push(t.NumDescriptorRanges);
+                if t.NumDescriptorRanges > 0 {
+                    // SAFETY: caller supplies `NumDescriptorRanges` live ranges.
+                    let ranges = unsafe {
+                        std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    };
+                    for r in ranges {
+                        key.extend([
+                            r.RangeType.0 as u32,
+                            r.NumDescriptors,
+                            r.BaseShaderRegister,
+                            r.RegisterSpace,
+                            r.Flags.0 as u32,
+                            r.OffsetInDescriptorsFromTableStart,
+                        ]);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    key.push(samplers.len() as u32);
+    for s in samplers {
+        key.extend([
+            s.Filter.0 as u32,
+            s.AddressU.0 as u32,
+            s.AddressV.0 as u32,
+            s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0 as u32,
+            s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderRegister,
+            s.RegisterSpace,
+            s.ShaderVisibility.0 as u32,
+        ]);
+    }
+    Some(key)
+}
+
+struct CachedRootSig {
+    /// Retains the parent device so its COM interface pointer stays live
+    /// (`refcount >= 1`) and can never be reused for a later device (`ABA`
+    /// across standalone test devices).
+    _device: ID3D12Device,
+    root: ID3D12RootSignature,
+    blob: Arc<[u8]>,
+}
+
+// SAFETY: D3D12 devices and root signatures are free-threaded COM objects;
+// `blob` is an immutable `Arc<[u8]>`.
+unsafe impl Send for CachedRootSig {}
+// SAFETY: as above; concurrent readers only clone `root` and `blob`.
+unsafe impl Sync for CachedRootSig {}
+
+type RootSigMap = std::collections::HashMap<Box<[u32]>, CachedRootSig>;
+
+static ROOT_SIGNATURES: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)
+}
+
+fn root_signature_in(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    cached: bool,
+    cache: &std::sync::RwLock<Option<RootSigMap>>,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    let flags = input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    let key = cached.then(|| root_sig_key(device, flags, params, samplers)).flatten();
+    if let Some(key) = &key
+        && let Some(entry) = cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(key.as_slice()))
+    {
+        return Ok((entry.root.clone(), entry.blob.clone()));
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1040,15 +1221,13 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (root, blob) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1064,8 +1243,22 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let made: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        (made, Arc::<[u8]>::from(bytes))
+    };
+    if let Some(key) = key {
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .entry(key.into_boxed_slice())
+            .or_insert_with(|| CachedRootSig {
+                _device: device.clone(),
+                root,
+                blob,
+            });
+        return Ok((entry.root.clone(), entry.blob.clone()));
     }
+    Ok((root, blob))
 }
 
 #[cfg(test)]
@@ -1524,5 +1717,218 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    fn sample_static_sampler(filter: u32, bias: f32) -> D3D12_STATIC_SAMPLER_DESC {
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            MipLODBias: bias,
+            MaxAnisotropy: 4,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+            MinLOD: 0.0,
+            MaxLOD: 12.0,
+            ShaderRegister: 0,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        }
+    }
+
+    #[test]
+    fn root_sig_key_buf_spills_past_inline_capacity() {
+        let mut buf = RootSigKeyBuf::new();
+        for i in 0..400u32 {
+            buf.push(i.wrapping_mul(7));
+        }
+        assert_eq!(buf.as_slice().len(), 400);
+        assert!(!buf.spill.is_empty());
+        let expected: Vec<u32> = (0..400u32).map(|i| i.wrapping_mul(7)).collect();
+        assert_eq!(buf.as_slice(), &expected[..]);
+        assert_eq!(&*buf.into_boxed_slice(), &expected[..]);
+    }
+
+    #[test]
+    fn root_signatures_deduplicate_by_exact_layout_and_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+        };
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let cache: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
+
+        let range_srv = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 2,
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let base_params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 4,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 1,
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range_srv,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        let base_sampler = sample_static_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, 0.0);
+
+        let (r1, b1) =
+            root_signature_in(&host.device, &base_params, &[base_sampler], false, true, &cache)
+                .unwrap();
+        let (r2, b2) =
+            root_signature_in(&host.device, &base_params, &[base_sampler], false, true, &cache)
+                .unwrap();
+        assert_eq!(r1.as_raw(), r2.as_raw(), "identical root layouts must share COM pointer");
+        assert!(Arc::ptr_eq(&b1, &b2), "identical root layouts must share serialized blob Arc");
+
+        // With `cached = false` (`VICTORY_ROOT_CACHE=0`), the cache is neither read nor populated
+        // and each call serializes a fresh blob (`!Arc::ptr_eq`), even on Windows 11 runtimes where
+        // `ID3D12Device::CreateRootSignature` itself deduplicates live COM objects.
+        let bypassed_cache: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
+        let (u1, ub1) = root_signature_in(
+            &host.device,
+            &base_params,
+            &[base_sampler],
+            false,
+            false,
+            &bypassed_cache,
+        )
+        .unwrap();
+        let (u2, ub2) = root_signature_in(
+            &host.device,
+            &base_params,
+            &[base_sampler],
+            false,
+            false,
+            &bypassed_cache,
+        )
+        .unwrap();
+        assert!(bypassed_cache.read().unwrap().is_none());
+        assert!(!Arc::ptr_eq(&ub1, &ub2));
+        assert!(!Arc::ptr_eq(&ub1, &b1));
+        assert_eq!(&ub1[..], &b1[..]);
+        assert_eq!(&ub2[..], &b1[..]);
+        assert!(!u1.as_raw().is_null() && !u2.as_raw().is_null());
+
+        // Compute vs graphics flag (`ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`) produces a distinct root signature.
+        let (r_compute, b_compute) =
+            root_signature_in(&host.device, &base_params, &[base_sampler], true, true, &cache)
+                .unwrap();
+        assert_ne!(r_compute.as_raw(), r1.as_raw());
+        assert_ne!(&b_compute[..], &b1[..]);
+
+        // Changing constant count, visibility, descriptor register, table range, or sampler bits yields distinct objects.
+        let mut alt_params = base_params;
+        alt_params[0].Anonymous.Constants.Num32BitValues = 8;
+        let (r_const, _) =
+            root_signature_in(&host.device, &alt_params, &[base_sampler], false, true, &cache)
+                .unwrap();
+        assert_ne!(r_const.as_raw(), r1.as_raw());
+
+        let mut alt_vis = base_params;
+        alt_vis[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        let (r_vis, _) =
+            root_signature_in(&host.device, &alt_vis, &[base_sampler], false, true, &cache)
+                .unwrap();
+        assert_ne!(r_vis.as_raw(), r1.as_raw());
+
+        let range_uav = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            ..range_srv
+        };
+        let mut alt_table = base_params;
+        alt_table[2].Anonymous.DescriptorTable.pDescriptorRanges = &range_uav;
+        let (r_table, _) =
+            root_signature_in(&host.device, &alt_table, &[base_sampler], false, true, &cache)
+                .unwrap();
+        assert_ne!(r_table.as_raw(), r1.as_raw());
+
+        let neg_zero_sampler = sample_static_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, -0.0);
+        let count_before_neg_zero = cache.read().unwrap().as_ref().unwrap().len();
+        let _ =
+            root_signature_in(&host.device, &base_params, &[neg_zero_sampler], false, true, &cache)
+                .unwrap();
+        assert_eq!(
+            cache.read().unwrap().as_ref().unwrap().len(),
+            count_before_neg_zero + 1,
+            "-0.0 and +0.0 MipLODBias must have distinct bit-exact keys"
+        );
+
+        let biased_sampler = sample_static_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0 as u32, -0.5);
+        let (r_biased, _) =
+            root_signature_in(&host.device, &base_params, &[biased_sampler], false, true, &cache)
+                .unwrap();
+        assert_ne!(r_biased.as_raw(), r1.as_raw());
+
+        let point_sampler = sample_static_sampler(D3D12_FILTER_MIN_MAG_MIP_POINT.0 as u32, 0.0);
+        let (r_point, _) =
+            root_signature_in(&host.device, &base_params, &[point_sampler], false, true, &cache)
+                .unwrap();
+        assert_ne!(r_point.as_raw(), r1.as_raw());
+
+        // Multi-device safety & ABA prevention: a standalone WARP device gets its own
+        // `OPTIONS19` answer and its own `ID3D12RootSignature`, and retaining `_device`
+        // keeps the device COM reference alive even after dropping the local handle.
+        if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            && let Ok(adapter) = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }
+        {
+            let mut warp: Option<ID3D12Device> = None;
+            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp) }.is_ok()
+                && let Some(warp) = warp
+                && warp.as_raw() != host.device.as_raw()
+            {
+                let host_opt19 = super::super::samplers::aniso_point_mip(&host.device);
+                let warp_opt19 = super::super::samplers::aniso_point_mip(&warp);
+                assert_eq!(super::super::samplers::aniso_point_mip(&host.device), host_opt19);
+                assert_eq!(super::super::samplers::aniso_point_mip(&warp), warp_opt19);
+
+                let (rw1, _) =
+                    root_signature_in(&warp, &base_params, &[base_sampler], false, true, &cache)
+                        .unwrap();
+                let (rw2, _) =
+                    root_signature_in(&warp, &base_params, &[base_sampler], false, true, &cache)
+                        .unwrap();
+                assert_eq!(rw1.as_raw(), rw2.as_raw());
+                assert_ne!(rw1.as_raw(), r1.as_raw(), "WARP and hardware devices must never share COM root signatures");
+                // Cache holds `_device` + `super::super::samplers` holds `HeldDevice`, so refcount > 1.
+                assert!(crate::host::references(&warp) >= 2);
+            }
+        }
     }
 }

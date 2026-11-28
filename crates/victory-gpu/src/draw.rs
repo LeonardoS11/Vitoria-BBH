@@ -2024,6 +2024,11 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                if compute { crate::copystat::C::RootSetsCompute } else { crate::copystat::C::RootSetsGraphics },
+                1,
+            );
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).

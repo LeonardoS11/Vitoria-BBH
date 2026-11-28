@@ -591,7 +591,21 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // On by digest, whatever the switch but `=0`, for the volumetric light's programs
+        // (trustno1-coder eeb17cc, 4f49709): `water_shading` `CS_TransmissionVolumetrics_Tiled`
+        // and `_Tiled_LocalLights`, and the underwater `CS_TransmissionVolumetricsSubmerged`
+        // (GTA VI 1.0.2.1), groups of 64 with an LDS read and write in one lane-branch region.
+        // No other form translates them for a 32-lane host: on NVIDIA their pipelines kept
+        // `WaveSize(64)`, the device refused them (0x80070057) and the water had no tiled
+        // volumetric light. Widened they translate (4, 7 and 29 branches taken wave-wide).
+        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && matches!(
+                c.digest,
+                [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
+                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
+                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+            );
+        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").map_or(scene_kernel, |v| v == "1");
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {

@@ -3570,6 +3570,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            layer,
         };
         if before {
             return crate::ambient::before_miss(list, &views);

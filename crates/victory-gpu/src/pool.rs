@@ -43,7 +43,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        let limit = spares(memory, crate::host::keep_freed());
+        SPARES.store(texture_spares(memory, limit, spare_scale().then(ahead)), Ordering::Relaxed);
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
@@ -51,10 +52,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, texture_limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -65,6 +67,31 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+/// `VICTORY_SPARE_SCALE=1` (off by default): the empty blocks kept are
+/// capped by the card's budget, a 32nd of it, but never below the blocks
+/// made ahead ([`ahead`]) or [`STAGING_KEPT`]: 12 blocks (768 MiB) on cards
+/// of 8 to 24 GiB instead of 64 (4 GiB). From trustno1 #784 (6eecf97).
+fn spare_scale() -> bool {
+    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+}
+
+/// `limit` capped as [`spare_scale`] says, when `ripe_ahead` (the blocks
+/// made ahead) is given.
+fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
+    match (memory, ripe_ahead) {
+        (Some([budget, ..]), Some(ripe_ahead)) => {
+            // Both Ripe::now and the staging pool's rested() read SPARES.
+            let scaled = (budget / 32 / BLOCK)
+                .max(ripe_ahead as u64)
+                .max(STAGING_KEPT as u64)
+                .min(SPARE_KEPT as u64);
+            limit.min(scaled as usize)
+        }
+        _ => limit,
     }
 }
 
@@ -89,6 +116,9 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+/// [`ahead`]'s default.
+const DEFAULT_RIPE_BLOCKS: usize = 12;
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
 /// 0: none, and new blocks are used at once, as before).
@@ -103,7 +133,12 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_RIPE_BLOCKS)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -800,6 +835,48 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+
+        let budgets = [
+            (1u64, 8, 12),
+            (8, 8, 12),
+            (12, 8, 12),
+            (16, 8, 12),
+            (24, 12, 12),
+            (256, SPARE_KEPT, SPARE_KEPT),
+        ];
+        for (gib, without_ripe, with_ripe) in budgets {
+            let budget = gib << 30;
+            for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
+                let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
+                let limit = spares(memory, true);
+                for (ripe_ahead, expected) in [
+                    (None, legacy),
+                    (Some(0), legacy.min(without_ripe)),
+                    (Some(DEFAULT_RIPE_BLOCKS), legacy.min(with_ripe)),
+                    (Some(16), legacy.min(without_ripe.max(16))),
+                ] {
+                    assert_eq!(
+                        texture_spares(memory, limit, ripe_ahead),
+                        expected,
+                        "{gib} GiB at {percent}%, scaled ripe floor={ripe_ahead:?}"
+                    );
+                }
+            }
+        }
+
+        let memory = Some([8 << 30, 1 << 30, 0, 0]);
+        assert_eq!(
+            texture_spares(memory, spares(memory, false), Some(DEFAULT_RIPE_BLOCKS)),
+            SPARE
+        );
+        assert_eq!(
+            texture_spares(None, spares(None, true), Some(DEFAULT_RIPE_BLOCKS)),
+            SPARE
+        );
+        assert_eq!(
+            texture_spares(memory, SPARE_KEPT, Some(SPARE_KEPT + 1)),
+            SPARE_KEPT
+        );
     }
 
     #[test]

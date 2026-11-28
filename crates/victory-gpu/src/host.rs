@@ -2358,7 +2358,7 @@ pub(crate) static SPARE_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]), and when
 /// an upload buffer is refused for want of memory ([`Host::upload_buffer`]).
 /// The bytes freed.
-fn trim_spare_chunks() -> u64 {
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {

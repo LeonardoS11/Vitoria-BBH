@@ -2192,6 +2192,16 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
+    // At the commit limit: drop the spare upload chunks the GPU side keeps
+    // idle (committed pages Windows can then give out) and try once more.
+    // 16 GB machines reached the limit while streaming core_restofworld.rpf,
+    // with hundreds of MB often kept spare at that moment (trustno1 #1049).
+    // SAFETY: as above.
+    if victory_gpu::trim_spare_chunks() > 0
+        && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    {
+        return true;
+    }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
     false
 }

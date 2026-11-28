@@ -38,7 +38,7 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         fourth.copy_from_slice(v(0));
         for &(offset, format) in elements {
             let at = offset as usize;
-            if format == 24 {
+            if format == 24 && rgb10a2() {
                 // DXGI_FORMAT_R10G10B10A2_UNORM. All four fields share one
                 // little-endian word. Keep the original bytes if it straddles
                 // the stride, as there is no complete packed vertex element.
@@ -62,6 +62,14 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
             }
         }
     }
+}
+
+/// Whether RGB10A2 inputs of the fourth vertex are extrapolated
+/// ([`fourth_rgb10a2`]; `VICTORY_RECT_RGB10A2=1`, trustno1 #1282) instead
+/// of keeping the first vertex's value as before. Always in tests.
+fn rgb10a2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_RECT_RGB10A2").is_ok_and(|v| v == "1"))
 }
 
 /// UNORM is linear within each field, so extrapolate the codes exactly and

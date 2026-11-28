@@ -1489,6 +1489,10 @@ pub(crate) fn log(frames: f64) {
         "waits for the views' locks per frame, all threads (number, time): {}",
         crate::descriptor::view_lock_waits(frames)
     );
+    tracing::info!(
+        "waits for the texture queues' locks per frame, all threads (number, time): {}",
+        crate::descriptor::host::queue_lock_waits(frames)
+    );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

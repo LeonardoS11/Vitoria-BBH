@@ -61,6 +61,11 @@ pub(super) trait Work: Send {
     fn shows(&self) -> bool;
     /// Whether it is a submission.
     fn runs(&self) -> bool;
+    /// Whether it goes behind everything put in the line before it, of
+    /// every queue, and before everything put in after it.
+    fn barrier(&self) -> bool {
+        false
+    }
     /// Whether it stands for other work, which takes its place in the line
     /// once it is free to go ([`Work::unfold`]).
     fn folded(&self) -> bool {
@@ -74,6 +79,11 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// [`Work::settle`], no later than `deadline`. Whether it is free to go.
+    fn settle_until(ask: &Self::Ask, _deadline: Instant) -> bool {
+        Self::settle(ask);
+        true
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -239,7 +249,16 @@ impl<W: Work> Lane<W> {
     pub(super) fn drain_until(&self, deadline: Option<Instant>) -> bool {
         let folded: Vec<W::Ask> =
             self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
-        folded.iter().for_each(W::settle);
+        // With a deadline the translations are waited for no later than it
+        // either (they took up to a second in the city, under a bound of 8 ms).
+        match deadline {
+            None => folded.iter().for_each(W::settle),
+            Some(deadline) => {
+                if !folded.iter().all(|ask| W::settle_until(ask, deadline)) {
+                    return false;
+                }
+            }
+        }
         let mut state = self.lock();
         if state.items.is_empty() && state.running.is_none() {
             return true;
@@ -335,6 +354,13 @@ impl<W: Work> Lane<W> {
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
+                if e.what.barrier() {
+                    // Only once it is the oldest; nothing behind it before.
+                    if heads.is_empty() {
+                        heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    }
+                    break;
+                }
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
@@ -403,7 +429,12 @@ impl<W: Work> Lane<W> {
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
+                // (Not past a barrier.)
+                let at = state
+                    .items
+                    .iter()
+                    .take_while(|e| !e.what.barrier())
+                    .position(|e| e.queue == entry.queue && e.number < limit);
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
@@ -478,6 +509,10 @@ enum Job {
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         super::Shown,
     ),
+    /// A page-mapping copy (`CopyPageMappingsBatchX`), its sources found
+    /// when the title called: done behind everything before it, before
+    /// everything after it ([`Work::barrier`]; `VICTORY_REMAP_IN_LINE=1`).
+    Remap(Box<dyn FnOnce() + Send>),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
@@ -527,6 +562,13 @@ impl Work for Job {
         }
     }
 
+    fn settle_until(ask: &Ask, deadline: Instant) -> bool {
+        match ask {
+            Ask::Lists(recordings) => recordings.iter().all(|r| r.wait_until(deadline)),
+            _ => true,
+        }
+    }
+
     fn mark_now() -> u64 {
         if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
     }
@@ -568,6 +610,10 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn barrier(&self) -> bool {
+        matches!(self, Job::Remap(..))
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
@@ -601,7 +647,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Remap(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -634,6 +680,7 @@ impl Work for Job {
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
+            Job::Remap(..) => "the line: a page-mapping copy",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -678,6 +725,12 @@ impl Work for Job {
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
+            }
+            Job::Remap(apply) => {
+                let began = Instant::now();
+                apply();
+                STATS_REMAP[0].fetch_add(1, Relaxed);
+                STATS_REMAP[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             }
             Job::Present(texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
@@ -844,6 +897,16 @@ pub(super) fn drain_for(most: Option<Duration>) -> bool {
     done
 }
 
+/// Page-mapping copies done in the line since the last frame-rate line, and
+/// their microseconds on our thread.
+static STATS_REMAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A page-mapping copy of queue `this`, done by our thread behind everything
+/// put in the line before it ([`Job::Remap`]).
+pub(super) fn remap_later(this: This, apply: Box<dyn FnOnce() + Send>) {
+    LANE.push(this as usize, [Job::Remap(apply)]);
+}
+
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
@@ -969,6 +1032,14 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    let r: Vec<f64> = STATS_REMAP.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    if r[0] > 0.0 {
+        tracing::info!(
+            "page-mapping copies done in the line (VICTORY_REMAP_IN_LINE), per frame: {:.2}, {:.2} ms of that thread's",
+            r[0] / frames,
+            r[1] / 1000.0 / frames
+        );
+    }
 }
 
 #[cfg(test)]
@@ -989,9 +1060,14 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Goes behind everything before it and before everything after.
+        Barrier(&'static str, Log),
     }
 
     impl Work for T {
+        fn barrier(&self) -> bool {
+            matches!(self, T::Barrier(..))
+        }
         type Ask = (usize, u64);
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
@@ -1032,7 +1108,7 @@ mod tests {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
                     }
                 }
-                T::Run(name, log) | T::Present(name, log) => log.lock().unwrap().push(name.into()),
+                T::Run(name, log) | T::Present(name, log) | T::Barrier(name, log) => log.lock().unwrap().push(name.into()),
                 T::Slow(name, log, gate) => {
                     let mut open = gate.0.lock().unwrap();
                     while !*open {
@@ -1155,6 +1231,30 @@ mod tests {
         let mut done = false;
         lane.push_behind(1, false, T::Signal(f, 2, log.clone()), || done = true);
         assert!(done);
+    }
+
+    /// A barrier (a page-mapping copy in the line) waits for everything put
+    /// in before it, of every queue, even what stands at a wait; nothing put
+    /// in after it goes before it, of any queue, nor is taken along past it.
+    #[test]
+    fn a_barrier_goes_behind_all_before_and_before_all_after() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(2, [T::Wait(f, 1), run("held compute")]);
+        lane.push(1, [part("draw 1")]);
+        lane.push(1, [T::Barrier("remap", log.clone())]);
+        lane.push(1, [part("draw 2")]);
+        lane.push(3, [run("copy after")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["draw 1"], "the barrier waits for the held compute; nothing after it goes");
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["draw 1", "held compute", "remap", "draw 2", "copy after"]);
+        let state = lane.lock();
+        assert_eq!((state.runs, state.items.len()), (0, 0));
     }
 
     /// A submission takes what follows it in its queue along, up to what it

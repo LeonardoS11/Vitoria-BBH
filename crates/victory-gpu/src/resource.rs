@@ -1029,6 +1029,23 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
 
+/// As a [`ManyPageMapper`], in two steps: the sources are found now, and
+/// what is returned maps them later (whether it all went). `None`: not
+/// now (a source not mapped, or one a copy not done yet maps); map as
+/// before.
+pub type LaterPageMapper = fn(&[(u64, u64, u64)]) -> Option<Box<dyn FnOnce() -> bool + Send>>;
+
+static LATER_PAGE_MAPPER: std::sync::OnceLock<LaterPageMapper> = std::sync::OnceLock::new();
+
+/// The runtime's mapper of pages found now and mapped later.
+pub fn use_later_page_mapper(mapper: LaterPageMapper) {
+    let _ = LATER_PAGE_MAPPER.set(mapper);
+}
+
+pub(crate) fn later_page_mapper() -> Option<LaterPageMapper> {
+    LATER_PAGE_MAPPER.get().copied()
+}
+
 /// Allocation attributes for resource memory: allocator id, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only

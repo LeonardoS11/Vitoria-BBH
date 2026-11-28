@@ -4470,6 +4470,23 @@ impl Shadow {
         same
     }
 
+    /// With `VICTORY_GUARD_BATCH=1`: the part of `[from, to)` a refresh batch
+    /// guards ahead of its copies (`crate::watch::guard_views_ahead`): of a
+    /// copy the guards watched when last asked about, cut to it, where no
+    /// shader writes (around those [`Shadow::update`] asks gap by gap, and
+    /// the batch leaves it to that). `None` otherwise.
+    pub(crate) fn guard_batch_range(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        if self.place.is_some() || self.watched.load(Ordering::Relaxed) != GUARDED {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to || self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return None;
+        }
+        Some((from, to))
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {

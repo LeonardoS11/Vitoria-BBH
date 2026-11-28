@@ -10007,6 +10007,18 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::critical::refresh_part(4, started);
         }
+        // `VICTORY_GUARD_BATCH=1`: the copies' view memory guarded at once,
+        // the guards' lock taken once for all of it, and each copy's asking
+        // answered from the journal (`crate::watch::guard_batch`).
+        let views_batched = ahead && crate::watch::guard_batch();
+        if views_batched {
+            let started = std::time::Instant::now();
+            let ranges: Vec<(usize, usize)> =
+                self.refreshes.iter().filter_map(|(shadow, from, to)| shadow.guard_batch_range(*from, *to)).collect();
+            crate::watch::guard_views_ahead(&ranges);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            crate::critical::refresh_part(4, started);
+        }
         let updates = std::time::Instant::now();
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -10047,6 +10059,9 @@ impl Batch {
         crate::critical::refresh_part(5, updates);
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+        if views_batched {
+            crate::watch::guard_views_done();
         }
     }
 }

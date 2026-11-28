@@ -35,6 +35,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+pub mod fgdebug;
 pub mod plan;
 pub mod trust;
 
@@ -306,6 +307,10 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+/// For [`fg_debug`]: the presents with frame generation on and the frames it
+/// reported shown since its last line (LOCAL).
+static FG_DEBUG_ON: AtomicU64 = AtomicU64::new(0);
+static FG_DEBUG_SHOWN: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -1460,6 +1465,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     }
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
+        FG_DEBUG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
         let presents = FG_ON_ALL.fetch_add(1, Relaxed) + 1;
@@ -1549,6 +1555,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         if code == 0 {
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            FG_DEBUG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             let before = FG_STATUS.swap(state.status, Relaxed);
             if state.status != before {
                 tracing::warn!(
@@ -1826,6 +1833,42 @@ fn texture(
         device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATES(state as i32), None, &mut made)?
     };
     made.ok_or_else(windows::core::Error::empty)
+}
+
+/// Every second, from the presenting thread, with the presents counted and
+/// the time they took (LOCAL): where `VICTORY_FRAMEGEN` asks for frame
+/// generation and `VICTORY_FG_DEBUG` is not off, logs the [`fgdebug`] line
+/// (the title's frames and the frames shown, apart) and gives the part of
+/// it for the window's caption.
+pub(crate) fn fg_debug(frames: f64, seconds: f64) -> Option<String> {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let asked = var("VICTORY_FRAMEGEN").is_some_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
+        asked && fgdebug::wanted(var("VICTORY_FG_DEBUG").as_deref(), cfg!(feature = "diagnostics"))
+    });
+    if !wanted {
+        return None;
+    }
+    let (ready, proxied) = (FG_READY.load(Acquire), SWAP_CHAIN_PROXIED.load(Acquire));
+    let stage = match PLAN.get() {
+        None => fgdebug::Stage::NotLoaded,
+        Some(plan) if !plan.framegen => fgdebug::Stage::Unsupported,
+        Some(_) if ready && proxied => fgdebug::Stage::Ready,
+        Some(_) if ready => fgdebug::Stage::NoProxy,
+        Some(_) => fgdebug::Stage::NoDevice,
+    };
+    let second = fgdebug::Second {
+        real: frames,
+        seconds,
+        on: FG_DEBUG_ON.swap(0, Relaxed),
+        shown: FG_DEBUG_SHOWN.swap(0, Relaxed),
+        status: FG_STATUS.load(Relaxed),
+        stage,
+    };
+    let (log, caption) = fgdebug::lines(&second)?;
+    tracing::info!("{log}");
+    Some(caption)
 }
 
 /// For the frame-rate line.

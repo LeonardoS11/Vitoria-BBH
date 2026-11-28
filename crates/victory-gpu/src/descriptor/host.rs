@@ -4894,17 +4894,6 @@ fn make_twinned(
                 return make(&view, at);
             }
             const BUFFER: u32 = 1;
-            // Unordered access to a block-compressed texture the title
-            // compresses on the GPU: made on a shadow of its blocks, copied
-            // into the texture after each dispatch that writes through it
-            // (`crate::bcuav`).
-            if *unordered
-                && resource[0] != BUFFER
-                && let Some((shadow, uav)) = crate::bcuav::view(resource, desc)
-            {
-                create_uav(Some(&shadow), Some(&uav), at);
-                return Some(Some(shadow));
-            }
             if resource[0] != BUFFER {
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader

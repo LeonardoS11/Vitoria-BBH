@@ -3442,7 +3442,6 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
-        self.bc_written(list, p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4634,30 +4633,6 @@ impl State {
         }
     }
 
-    /// A dispatch of `p` was recorded: what it wrote through unordered views
-    /// of block-compressed textures the title placed, made on shadows of
-    /// their blocks, is copied into those textures (`crate::bcuav`). Right
-    /// after the dispatch, so that a later dispatch or draw of the list reads
-    /// the blocks, whether or not the title puts a barrier between them. The
-    /// views are found as the program's tables name them (`table_view`):
-    /// a view picked from the heap by index is not seen.
-    fn bc_written(&self, list: &HostList, p: &HostPipeline) {
-        if !crate::bcuav::any() {
-            return;
-        }
-        for stage in &p.stages {
-            let t = stage.translated();
-            for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
-                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
-                    continue;
-                };
-                if let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
-                    crate::bcuav::written(list, &view);
-                }
-            }
-        }
-    }
-
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
@@ -4990,7 +4965,6 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
-            self.bc_written(list, p);
         } else {
             self.drew(list, Some(p));
         }

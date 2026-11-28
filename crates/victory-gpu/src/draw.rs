@@ -2301,7 +2301,7 @@ impl State {
                 crate::host::wide_write(a, len, pipeline);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(a, len, 1, pipeline);
-                s.gpu_writes_dirty(list, a, len, dirty);
+                s.shader_writes(list, a, len, dirty);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3178,7 +3178,7 @@ impl State {
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
+                        if refused > held_cap() {
                             break;
                         }
                     } else if refused > 256 {
@@ -5405,7 +5405,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::host::wide_write(address, len, 0);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(address, len, 0, DECLARER.get());
-                shadow.gpu_writes_dirty(list, address, len, DIRTY_TRACKED.get());
+                shadow.shader_writes(list, address, len, DIRTY_TRACKED.get());
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5698,6 +5698,19 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
         last.1 = now;
     }
     (last.2 as u64).max(1)
+}
+
+/// Slots a pass holds back for room before it stops
+/// (`VICTORY_TEXTURE_HELD_CAP`, default 1024; trustno1 #1095 has 128). Each
+/// such look costs the thread that records the frame some 15-20 us and makes
+/// nothing: in a cutscene with the card at its texture line, passes held
+/// 6,000-35,000 slots a second and took 150-550 ms a second there. The slots
+/// not reached stay due for the next pass.
+fn held_cap() -> i32 {
+    static CAP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HELD_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+    })
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM

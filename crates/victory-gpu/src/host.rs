@@ -2250,16 +2250,43 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
+    /// Keeps `thing` (`size` bytes). Where that takes the kept bytes past
+    /// `most`, with `evict` ([`spare_evict`]) the things kept longest go
+    /// first to make room (#930): they were given back before everything
+    /// else kept and not asked for since, while what was just given back is
+    /// of a size in use. Gives what is not kept, to be freed: those evicted,
+    /// or `thing` itself when it is larger than `most` alone, or (`evict`
+    /// off, the default) when it does not fit, as before.
+    fn give(&mut self, thing: T, size: u64, most: u64, evict: bool) -> Vec<(T, u64)> {
+        if size > most || (!evict && self.bytes + size > most) {
+            return vec![(thing, size)];
+        }
+        let mut out = Vec::new();
+        // `kept` is in the order things were given back: the front is the
+        // oldest (a take removes, a give appends).
+        let over = (self.bytes + size).saturating_sub(most);
+        if over > 0 {
+            let (mut freed, mut n) = (0, 0);
+            while freed < over {
+                freed += self.kept[n].1;
+                n += 1;
+            }
+            out.extend(self.kept.drain(..n));
+            self.bytes -= freed;
         }
         self.bytes += size;
         self.kept.push((thing, size));
-        None
+        out
     }
+}
+
+/// `VICTORY_SPARE_EVICT=1`: a scratch chunk given back to a full pool is
+/// kept, and the oldest kept chunks are freed to make room for it (#930).
+/// Off by default (upstream has it on): the chunk given back is freed and
+/// the chunks kept stay, as before.
+fn spare_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_EVICT").is_some_and(|v| v == "1"))
 }
 
 /// Scratch chunks no list holds.
@@ -2297,22 +2324,24 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
-                spare.give(chunk, size, limit)
-            } else {
-                Some(chunk)
-            };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            if !scratch_pool() {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+                continue;
+            }
+            let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+            // Counted as kept first: what comes back is either this chunk or
+            // chunks kept before it, and both are counted out the same way.
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            for (chunk, size) in spare.give(chunk, size, limit, spare_evict()) {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                SPARE_EVICTED.fetch_add(size, Ordering::Relaxed);
+                freed.push(chunk);
             }
         }
     }
@@ -2320,13 +2349,20 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+/// Bytes of scratch chunks freed when given back to a full pool (the
+/// oldest kept ones with `VICTORY_SPARE_EVICT=1`, or the chunk itself
+/// without) since the start.
+pub(crate) static SPARE_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets go of the scratch chunks kept idle: when the system is short of
+/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]), and when
+/// an upload buffer is refused for want of memory ([`Host::upload_buffer`]).
+/// The bytes freed.
+pub fn trim_spare_chunks() -> u64 {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
-            return;
+            return 0;
         }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
@@ -2338,7 +2374,27 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+    bytes
 }
+
+/// What `make` gives, and when it failed for want of memory (`E_OUTOFMEMORY`)
+/// what it gives once more after `free` gave memory back; with the bytes
+/// `free` gave back (0: not asked again).
+fn make_or_free_and_retry<T>(
+    make: impl Fn() -> windows::core::Result<T>,
+    free: impl FnOnce() -> u64,
+) -> (windows::core::Result<T>, u64) {
+    match make() {
+        Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY => match free() {
+            0 => (Err(e), 0),
+            freed => (make(), freed),
+        },
+        made => (made, 0),
+    }
+}
+
+/// Upload buffers made on the second try ([`make_or_free_and_retry`]).
+static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the upload buffers of lists' copies ([`HostList::upload`]: the
 /// texels a title copy takes from a buffer, the zeros of a texture's new
@@ -2436,7 +2492,7 @@ fn give_uploads(uploads: Vec<(Upload, u64, bool)>) {
     let mut freed = Vec::new();
     for (upload, class, shared) in uploads {
         let mut spare = UPLOADS[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner());
-        freed.extend(spare.give(upload, class, limit));
+        freed.extend(spare.give(upload, class, limit, false));
     }
     // Let go outside the locks.
     drop(freed);
@@ -2731,6 +2787,27 @@ impl CardPlan {
             }
         }
     }
+
+    /// `VICTORY_GPU_RO_CHECK=1`: the compared pieces the card found changed
+    /// are told to [`crate::gpuro::checked`], which counts those in
+    /// GPU-read-only title memory.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::gpuro::check() {
+            return;
+        }
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let title = r.shadow.span().0;
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if lo < hi {
+                    crate::gpuro::checked(title + lo as u64, (hi - lo) as u64, r.declared);
+                }
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -2753,6 +2830,86 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
     up: Option<upq::Slot>,
+}
+
+/// Whether a fill of upload memory that reads title memory a copy at its
+/// place earlier in the same list writes reads that copy's source instead
+/// (`VICTORY_FILL_THROUGH_PLACED=1`; off by default; part 1 of trustno1
+/// #1044 56efa8e, measured on a Radeon only). The bytes the fill is to get
+/// are the copy's source bytes; with nothing in the air the CPU puts exactly
+/// those there first ([`place::Placed::prepare`]) and the fill reads them
+/// back. Read from the source, the fill no longer reads the copy's
+/// destination: flights that write the destination no longer hold the
+/// submission, and the card's steps no longer refuse it for a copy at its
+/// place (`card_steps::BEHIND_PLACED`; 7900 GRE: submission wait 24.3 to
+/// 2.7 ms). Only a fill wholly inside the copy's destination, the copy's
+/// source and destination apart, and only if nothing after the copy and
+/// before the fill writes the fill's bytes or the copy's source: another copy
+/// at its place, a buffer copy, a shader's declared write, or a step of ours
+/// that may write title memory (`Step::Run`, which ends the look). The other
+/// steps (fills, refreshes, host-only steps, textures and their uploads)
+/// write our own memory, not the title's.
+fn fill_through_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_THROUGH_PLACED").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame line ([`fill_through_on`]): fills read through a copy
+/// at its place to its source; fills over one only in part, and fills inside
+/// one whose bytes were written in between (both left as they were).
+static FILL_THROUGH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`fill_through_on`]: where a fill of `len` bytes at `src` recorded after
+/// `copies` reads. `first` is where in `copies` the list's first copy at its
+/// place lies (`Deferred::placed_first`): most lists have none, and their
+/// fills look at no step.
+fn fill_through_placed(copies: &[Step], first: Option<usize>, src: usize, len: usize) -> usize {
+    let Some(first) = first else {
+        return src;
+    };
+    if len == 0 || !fill_through_on() {
+        return src;
+    }
+    let copies = &copies[first.min(copies.len())..];
+    let meets = |a: usize, b: usize, from: usize, to: usize| a < to && from < b;
+    let end = src + len;
+    // Ranges written between the copy and the fill, seen walking back.
+    let mut between: Vec<(usize, usize)> = Vec::new();
+    for step in copies.iter().rev().take(4096) {
+        match step {
+            Step::Placed(p) => {
+                let (d0, d1) = (p.dst, p.dst + p.len);
+                if src >= d0 && end <= d1 {
+                    let from = p.src + (src - d0);
+                    let clear = !meets(p.src, p.src + p.len, d0, d1)
+                        && !between.iter().any(|&(a, b)| meets(a, b, from, from + len));
+                    FILL_THROUGH[if clear { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+                    return if clear { from } else { src };
+                }
+                if meets(d0, d1, src, end) {
+                    FILL_THROUGH[1].fetch_add(1, Ordering::Relaxed);
+                    return src;
+                }
+                between.push((d0, d1));
+            }
+            &Step::Copy(dst, _, n) => {
+                if meets(dst, dst + n, src, end) {
+                    return src;
+                }
+                between.push((dst, dst + n));
+            }
+            &Step::GpuWrite(_, at, n, _) => {
+                if meets(at, at + n, src, end) {
+                    return src;
+                }
+                between.push((at, at + n));
+            }
+            Step::Run(_) => return src,
+            // Our own memory only (see `fill_through_on`).
+            Step::Fill(..) | Step::Refresh(..) | Step::Host(..) | Step::Texture(_) | Step::Upload(_) => {}
+        }
+    }
+    src
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2794,6 +2951,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Where in `copies` the first copy at its place is
+    /// ([`fill_through_placed`] looks no further back).
+    placed_first: Option<usize>,
     uploads: Vec<ID3D12Resource>,
     /// Upload buffers kept for other lists once this one's recording is
     /// forgotten ([`upload_pool`]): the buffer, its size, whether it is
@@ -5666,6 +5826,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6082,6 +6243,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -8183,9 +8345,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+        let mut deferred = self.deferred();
+        let src = fill_through_placed(&deferred.copies, deferred.placed_first, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, None));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -8206,16 +8368,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        let mut deferred = self.deferred();
+        let src = fill_through_placed(&deferred.copies, deferred.placed_first, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let mut deferred = self.deferred();
+        let src = fill_through_placed(&deferred.copies, deferred.placed_first, src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -9928,6 +10092,18 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             crate::critical::refresh_part(4, started);
         }
+        // `VICTORY_GUARD_BATCH=1`: the copies' view memory guarded at once,
+        // the guards' lock taken once for all of it, and each copy's asking
+        // answered from the journal (`crate::watch::guard_batch`).
+        let views_batched = ahead && crate::watch::guard_batch();
+        if views_batched {
+            let started = std::time::Instant::now();
+            let ranges: Vec<(usize, usize)> =
+                self.refreshes.iter().filter_map(|(shadow, from, to)| shadow.guard_batch_range(*from, *to)).collect();
+            crate::watch::guard_views_ahead(&ranges);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            crate::critical::refresh_part(4, started);
+        }
         let updates = std::time::Instant::now();
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -9968,6 +10144,9 @@ impl Batch {
         crate::critical::refresh_part(5, updates);
         if ahead {
             crate::watch::ask_ahead_done();
+        }
+        if views_batched {
+            crate::watch::guard_views_done();
         }
     }
 }
@@ -10308,9 +10487,43 @@ impl Host {
         }
     }
 
+    /// A committed upload buffer of `size` bytes, mapped.
+    ///
+    /// Refused for want of memory (`0x8007000E`), it is asked again once
+    /// after the spare scratch chunks no list holds are freed: they are upload
+    /// buffers too, in the same budget, the PC's memory the card may use. That
+    /// budget can run out while the PC itself still has memory free, and then
+    /// nothing else frees them (the sweep does once the PC is short, every
+    /// second). With 15.7 GB of RAM, 368 buffers of 256 KiB were refused in
+    /// 4 s at world load and the run ended there (#944), while up to 128 MiB
+    /// of them can be kept spare on such a PC.
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        let (made, freed) = make_or_free_and_retry(|| self.make_upload_buffer(size), trim_spare_chunks);
+        if freed > 0 && made.is_ok() {
+            let times = UPLOAD_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(
+                    size,
+                    freed_mb = freed >> 20,
+                    times,
+                    "an upload buffer refused for want of memory (0x8007000E) was made once the spare scratch chunks were freed"
+                );
+            }
+        }
+        match made {
+            Ok(made) => Some(made),
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, size, "no upload buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::upload_buffer`]'s one try.
+    fn make_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -10353,14 +10566,8 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
-                None
-            }
-        }
+        made?;
+        Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
     }
 }
 
@@ -10556,6 +10763,15 @@ impl Meter {
                     place::FORWARDED.swap(0, Ordering::Relaxed) as f64 / frames
                 );
             }
+            if fill_through_on() {
+                let through: Vec<f64> = FILL_THROUGH.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+                tracing::info!(
+                    "fills read through a copy at its place to its source per frame (VICTORY_FILL_THROUGH_PLACED=1): {:.1}; left: {:.1} in part over one, {:.1} written in between",
+                    through[0],
+                    through[1],
+                    through[2],
+                );
+            }
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -10565,6 +10781,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             declarers_line(frames);
             crate::shadow::back_line(frames);
+            crate::gpuro::line(frames);
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::dirty::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -11911,20 +12128,65 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{Spare, make_or_free_and_retry};
+
+    /// What [`Spare::give`] did not keep, by thing.
+    fn things(out: Vec<(u32, u64)>) -> Vec<u32> {
+        out.into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Refused for want of memory, a buffer is asked again once memory was
+    /// given back; not when none was, nor after another refusal (#944).
+    #[test]
+    fn an_out_of_memory_refusal_is_tried_again_once_memory_is_given_back() {
+        use std::cell::Cell;
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::{Error, HRESULT};
+        let tries = Cell::new(0);
+        // Refused, then made once 4 MiB went.
+        let refused_once = || {
+            tries.set(tries.get() + 1);
+            if tries.get() == 1 { Err(Error::from(E_OUTOFMEMORY)) } else { Ok(7) }
+        };
+        let (made, freed) = make_or_free_and_retry(refused_once, || 4 << 20);
+        assert_eq!((made.ok(), freed, tries.get()), (Some(7), 4 << 20, 2));
+        // Refused, with nothing to give back: tried once.
+        let refused = |code: HRESULT| {
+            tries.set(tries.get() + 1);
+            Err::<u32, _>(Error::from(code))
+        };
+        tries.set(0);
+        let (made, freed) = make_or_free_and_retry(|| refused(E_OUTOFMEMORY), || 0);
+        assert_eq!((made.map_err(|e| e.code()), freed, tries.get()), (Err(E_OUTOFMEMORY), 0, 1));
+        // Another refusal: nothing is freed for it, and it is tried once.
+        let asked_to_free = Cell::new(false);
+        tries.set(0);
+        let (made, freed) = make_or_free_and_retry(
+            || refused(E_INVALIDARG),
+            || {
+                asked_to_free.set(true);
+                1
+            },
+        );
+        assert_eq!((made.map_err(|e| e.code()), freed, tries.get()), (Err(E_INVALIDARG), 0, 1));
+        assert!(!asked_to_free.get());
+        // Made at once: nothing freed.
+        let (made, freed) = make_or_free_and_retry(|| Ok(3), || unreachable!("nothing to free for"));
+        assert_eq!((made.ok(), freed), (Some(3), 0));
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
-    /// kept past the limit.
+    /// kept past the limit (`VICTORY_SPARE_EVICT` off: the one given back).
     #[test]
     fn kept_things_come_back_by_size_within_the_limit() {
         let mut spare: Spare<u32> = Spare::new();
         assert_eq!(spare.take(4), None);
-        assert_eq!(spare.give(1, 4, 10), None);
-        assert_eq!(spare.give(2, 1, 10), None);
-        assert_eq!(spare.give(3, 4, 10), None);
+        assert!(spare.give(1, 4, 10, false).is_empty());
+        assert!(spare.give(2, 1, 10, false).is_empty());
+        assert!(spare.give(3, 4, 10, false).is_empty());
         assert_eq!(spare.bytes, 9);
         // Past the limit: handed back, nothing changes.
-        assert_eq!(spare.give(4, 4, 10), Some(4));
+        assert_eq!(things(spare.give(4, 4, 10, false)), vec![4]);
         assert_eq!(spare.bytes, 9);
         assert_eq!(spare.take(2), None, "no thing of that size");
         assert_eq!(spare.take(4), Some(3));
@@ -11933,6 +12195,79 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// A full pool keeps what was just given back and frees the things kept
+    /// longest to make room (#930), and only as many as needed.
+    #[test]
+    fn a_full_pool_frees_its_oldest_to_keep_the_one_given_back() {
+        let mut spare: Spare<u32> = Spare::new();
+        for thing in 1..=5 {
+            assert!(spare.give(thing, 2, 10, true).is_empty());
+        }
+        assert_eq!(spare.bytes, 10);
+        // 3 bytes over: the two oldest (4 bytes) go.
+        assert_eq!(things(spare.give(6, 3, 10, true)), vec![1, 2]);
+        assert_eq!(spare.bytes, 9);
+        assert_eq!(spare.take(3), Some(6), "the one given back is kept");
+        // A thing taken and given back is the newest again.
+        assert_eq!(spare.take(2), Some(5));
+        assert!(spare.give(5, 2, 10, true).is_empty());
+        assert_eq!(spare.kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec![3, 4, 5]);
+        // 1 byte over a lower limit: only the oldest goes.
+        assert_eq!(things(spare.give(7, 2, 7, true)), vec![3]);
+        assert_eq!(spare.kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec![4, 5, 7]);
+        // Larger than the limit alone: not kept, and nothing else goes.
+        assert_eq!(things(spare.give(8, 11, 10, true)), vec![8]);
+        assert_eq!(spare.bytes, 6);
+    }
+
+    /// The case from #930: a 128 MiB pool full of 256 KiB chunks, then 4 MiB
+    /// ones taken and given back. Without eviction none of the big ones is
+    /// ever kept; with it every take after the first finds one.
+    #[test]
+    fn chunks_of_a_new_size_are_reused_at_capacity() {
+        const KIB: u64 = 1 << 10;
+        let (most, small, big) = (128 << 20, 256 * KIB, 4 << 20);
+        for evict in [false, true] {
+            let mut spare: Spare<u32> = Spare::new();
+            for thing in 0..512 {
+                assert!(spare.give(thing, small, most, evict).is_empty());
+            }
+            let (mut hits, mut made) = (0, 1000);
+            for _ in 0..64 {
+                let chunk = match spare.take(big) {
+                    Some(chunk) => {
+                        hits += 1;
+                        chunk
+                    }
+                    None => {
+                        made += 1;
+                        made
+                    }
+                };
+                drop(spare.give(chunk, big, most, evict));
+            }
+            assert_eq!(hits, if evict { 63 } else { 0 }, "evict={evict}");
+            assert!(spare.bytes <= most);
+        }
+    }
+
+    /// One 4 MiB chunk into a full pool of 512 chunks of 256 KiB: the 16
+    /// oldest go and 128 MiB stay kept, the new one among them (#930).
+    #[test]
+    fn one_big_chunk_into_a_full_pool() {
+        const KIB: u64 = 1 << 10;
+        let (most, small, big) = (128 << 20, 256 * KIB, 4 << 20);
+        let mut spare: Spare<u32> = Spare::new();
+        for thing in 0..512 {
+            assert!(spare.give(thing, small, most, true).is_empty());
+        }
+        assert_eq!(things(spare.give(9999, big, most, true)), (0..16).collect::<Vec<_>>());
+        assert_eq!(spare.bytes, most);
+        assert_eq!(spare.kept.len(), 497);
+        assert_eq!(spare.take(big), Some(9999));
+        assert_eq!(spare.bytes, most - big);
     }
 }
 

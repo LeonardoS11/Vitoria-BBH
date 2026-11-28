@@ -120,11 +120,20 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod wcback;
+#[cfg(windows)]
+mod gpuro;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Drops the spare upload scratch chunks kept idle, giving their committed
+/// memory back; the bytes freed (0: none were kept). For a retry after a
+/// refused `VirtualAlloc(MEM_COMMIT)`.
+#[cfg(windows)]
+pub use host::trim_spare_chunks;
 #[cfg(windows)]
 pub use wcback::title_memory_reserved;
+#[cfg(windows)]
+pub use gpuro::{title_memory_gpu_protection, tracking as gpu_ro_tracking};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

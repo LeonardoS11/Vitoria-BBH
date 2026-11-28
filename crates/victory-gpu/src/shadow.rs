@@ -114,6 +114,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With [`by_address`]: the bytes of its card cap
+    /// ([`ADDRESS_CARD_CAP_USED`]) this copy holds, given back when it goes.
+    address_card: u64,
+    /// With [`by_address`] and [`address_card_own`]: the copy was not counted
+    /// in [`WINDOW_CARD_BYTES`], so it is not counted down there either.
+    not_window_card: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -346,7 +352,25 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + address_card_own_bytes()
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether by-address copies are counted on their own
+/// ([`ADDRESS_CARD_CAP_USED`], their card sides only) instead of with the
+/// windows' card sides (`VICTORY_ADDRESS_CARD_USED=1`; off by default;
+/// trustno1 #916 4fb7197). Counted with the windows, every arena, also one
+/// whose side is in the PC's memory, takes from `VICTORY_CARD_WINDOWS_MB`,
+/// and about 1 GiB of them could leave later windows out of the card; on,
+/// more windows go to the card's memory.
+fn address_card_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADDRESS_CARD_USED").is_some_and(|v| v == "1"))
+}
+
+/// With [`address_card_own`]: the bytes of by-address card sides alive.
+fn address_card_own_bytes() -> u64 {
+    if address_card_own() { ADDRESS_CARD_CAP_USED.load(Ordering::Relaxed) } else { 0 }
 }
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
@@ -359,6 +383,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + address_card_own_bytes()
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
@@ -489,6 +514,10 @@ fn window_card_most() -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of [`by_address`] copies in the card's own memory, against their
+/// cap (`VICTORY_MEMORY_CARD_MB`); given back when a copy goes.
+static ADDRESS_CARD_CAP_USED: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
@@ -2858,6 +2887,12 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // Its share of the by-address cap back (trustno1 #916): kept for the
+        // run, the cap was spent by arenas long gone and later ones fell to
+        // the PC's memory.
+        if self.address_card != 0 {
+            ADDRESS_CARD_CAP_USED.fetch_sub(self.address_card, Ordering::Relaxed);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         // The piece baseline goes with the copy: its share of the cap back.
@@ -2873,7 +2908,9 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if !self.not_window_card {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3448,6 +3485,8 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            address_card: 0,
+            not_window_card: false,
         }
     }
 
@@ -3469,6 +3508,33 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         self.gpu_writes_dirty(list, address, len, false);
+    }
+
+    /// [`Shadow::gpu_writes_dirty`] for what shaders may write through an
+    /// unordered-access view (not the destinations of copies, which the
+    /// copy engine writes whatever the page protection): with
+    /// `VICTORY_GPU_RO_SKIP=1` the parts the title asked GPU-read-only
+    /// ([`crate::gpuro`]) are cut out, since the console's shaders cannot
+    /// store there; with `VICTORY_GPU_RO_CHECK=1` they are only counted.
+    /// Both off (the default), it is [`Shadow::gpu_writes_dirty`].
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, tracked: bool) {
+        if !crate::gpuro::tracking() || self.place.is_some() {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        }
+        let len = len.min(self.left(address));
+        let Some(parts) = crate::gpuro::writable(address, len) else {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        };
+        crate::gpuro::clipped(len, parts.iter().map(|&(a, b)| b - a).sum());
+        if !crate::gpuro::skip() {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        }
+        for (a, b) in parts {
+            self.gpu_writes_dirty(list, a, b - a, tracked);
+        }
     }
 
     /// [`Shadow::gpu_writes`]; `tracked`: `SLOT_DIRTY` records every 64 KiB
@@ -4441,6 +4507,23 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// With `VICTORY_GUARD_BATCH=1`: the part of `[from, to)` a refresh batch
+    /// guards ahead of its copies (`crate::watch::guard_views_ahead`): of a
+    /// copy the guards watched when last asked about, cut to it, where no
+    /// shader writes (around those [`Shadow::update`] asks gap by gap, and
+    /// the batch leaves it to that). `None` otherwise.
+    pub(crate) fn guard_batch_range(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        if self.place.is_some() || self.watched.load(Ordering::Relaxed) != GUARDED {
+            return None;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to || self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return None;
+        }
+        Some((from, to))
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -5925,7 +6008,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
@@ -5934,17 +6016,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let (staging, data) = host.shared_buffer(len)?;
     // A refusal gives its bytes back (from Belobug e942896): counted and not
     // made, they were lost to every later arena.
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+    let on_card = if room && ADDRESS_CARD_CAP_USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            ADDRESS_CARD_CAP_USED.fetch_sub(len, Ordering::Relaxed);
             None
         })
     } else {
         if room {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            ADDRESS_CARD_CAP_USED.fetch_sub(len, Ordering::Relaxed);
         }
         None
     };
+    let on_card_there = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -5952,12 +6035,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    if !address_card_own() {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     crate::wcback::made_over(start as usize, len as usize);
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.not_window_card = address_card_own();
+    if on_card_there {
+        shadow.address_card = len;
+    }
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,

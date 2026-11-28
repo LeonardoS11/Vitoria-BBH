@@ -47,6 +47,9 @@ pub(crate) struct Pending {
     /// Started when the title creates it, even on a cold start
     /// ([`scene_input`]).
     scene_input: bool,
+    /// The last title frame a draw asked for it and found it not made
+    /// ([`newest`]).
+    asked_frame: AtomicU64,
 }
 
 /// The compute program that builds the heads' blend-shape map, which the
@@ -86,6 +89,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -198,6 +202,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         match compute_wait() {
             // A dispatch: waited for until its pipeline is made, past the
@@ -209,7 +215,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_made(p, most);
                 }
             }
-            _ => wait(p, crate::frame::current()),
+            _ => wait(p, frame),
         }
     }
     p.made.get()?.as_ref()
@@ -450,6 +456,7 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -460,6 +467,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            promotions_since_sweep: 0,
             requested: VecDeque::new(),
         }
     }
@@ -485,17 +493,29 @@ impl Queue {
         } else {
             self.early.push_back(p.clone());
         }
+        if prev == EARLY {
+            self.promotions_since_sweep += 1;
+        }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        // Requested work can keep stale early entries behind an unclaimed one.
+        // Sweep on a worker, only after enough promotions to pay for this scan.
+        let early_slots = self.early.len() + self.slow.len();
+        if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
+            let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
+            self.early.retain(early);
+            self.slow.retain(early);
+            self.promotions_since_sweep = 0;
+        }
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -507,6 +527,29 @@ impl Queue {
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+}
+
+/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// one a draw of this frame or the one before asked for, else the oldest.
+/// In the order asked alone, a cold library had the world's requests waiting
+/// 10 to 175 s behind requests of scenes the title had already left, and the
+/// frame on screen got none of its own until those were made. Off: in the
+/// order asked, as before.
+fn now_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+}
+
+fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    if !now_first() {
+        return list.pop_front();
+    }
+    let since = crate::frame::current().saturating_sub(1);
+    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    match at {
+        Some(at) => list.remove(at),
+        None => list.pop_front(),
     }
 }
 
@@ -724,6 +767,28 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn promoted_work_releases_its_early_references_while_requests_continue() {
+        let mut queue = Queue::new();
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (regular, slow) = (new(), new());
+        queue.push_as(&regular, EARLY, false);
+        queue.push_as(&slow, EARLY, true);
+        let mut completed = Vec::new();
+        for i in 0..128 {
+            let p = new();
+            completed.push(Arc::downgrade(&p));
+            assert_eq!(queue.push_as(&p, EARLY, i % 2 == 0), Some(true));
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+            assert!(Arc::ptr_eq(&p, &queue.pop(false, 1).unwrap()));
+        }
+        let held = completed.iter().filter(|p| p.strong_count() != 0).count();
+        assert!(held <= 2, "{held} completed jobs still held by early queues");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &regular));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow));
         assert!(queue.pop(false, 1).is_none());
     }
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=Servidor de tarefas do kit de testes victory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kit
+WorkingDirectory=/srv/kit-victory
+# Opcao A (sem dominio): HTTPS direto com certificado autoassinado, fixado no convite.
+ExecStart=/usr/bin/python3 /srv/kit-victory/servidor.py --dados /srv/kit-victory/dados servir --endereco 0.0.0.0 --porta 8443 --cert /srv/kit-victory/cert.pem --key /srv/kit-victory/key.pem
+# Opcao B (com dominio e Caddy na frente): troque a linha acima por
+# ExecStart=/usr/bin/python3 /srv/kit-victory/servidor.py --dados /srv/kit-victory/dados servir --endereco 127.0.0.1 --porta 8443
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/kit-victory/dados
+
+[Install]
+WantedBy=multi-user.target

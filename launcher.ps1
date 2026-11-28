@@ -1,0 +1,1227 @@
+﻿# Launcher do GTA VI (victory): uma janela com três modos — Jogar, Entrar na fila de testes e Multiplayer.
+# Funciona em dois lugares (o "layout" é descoberto na partida, em Get-Layout):
+#   kit    launcher.ps1 na pasta do kit (ao lado de worker.ps1 e comum.ps1): só chama o worker.ps1 do kit
+#          (-Jogar, -Agente, -Componentes/-Baixar) e o iniciar.cmd; nada de caminho, servidor ou segredo aqui.
+#   local  PC de quem organiza: TODOS os caminhos vêm de launcher.local.json ao lado do launcher (não é publicado);
+#          mesma chamada dos jogar-*.ps1 (receita da z32 + opções) e o mesmo trinco da placa.
+#   nenhum fora do kit e sem launcher.local.json: só avisa para abrir o launcher de dentro da pasta do kit.
+# Uso:
+#   Jogar.cmd (duplo clique)                     abre a janela
+#   powershell -File launcher.ps1 -Simular [-Modo jogar|ajudar|multiplayer] [opções]   só mostra o que faria
+#   opções: -Console S|X -RT 0|1 -Upscaling propria|cheia|quality|balanced|performance -FG 0|1 -FGDebug 0|1
+#           -Som 0|1 -Build jogavel|dlss -Chao 0|1 -Mnk 0|1 -Nome <nome no multiplayer>
+#           -Ajuda entrar|sair|continuar|parar-agora|participar|convite [-Jogo <pasta do jogo>]
+#           (participar = entrar sem convite, kit 18: worker -Agente abrir; convite = iniciar.cmd)
+#   -Simular -Modo componentes [-Pacote streamline|fidelityfx]   estado das DLLs dos fabricantes e o que baixaria (sem rede)
+#   -Simular -Modo preparar [opções]   o que "Preparar o jogo" faria para o exe dessas opções (sem rodar nada)
+#   -Preparar [opções] [-LimiteWarm N]  prepara no console (traduz shaders; aquece pipelines se houver histórico); só PC local
+#           (-Modo ajudar = "Entrar na fila de testes", o mesmo do iniciar.cmd do kit)
+#           (o que não for passado vem das preferências salvas; senão do padrão)
+#           -PlacaFingida '<nome>' -HagsFingido 0|1|2 simulam outra placa (só com -Simular)
+param(
+    [switch]$Simular, [switch]$Executar, [switch]$InjetarMp, [string]$Token = '',
+    [ValidateSet('jogar','ajudar','multiplayer','componentes','preparar')][string]$Modo,
+    [switch]$Preparar, [int]$LimiteWarm = 0,
+    [ValidateSet('streamline','fidelityfx')][string]$Pacote,
+    [ValidateSet('S','X')][string]$Console,
+    [ValidateSet('0','1')][string]$RT,
+    [ValidateSet('propria','cheia','quality','balanced','performance')][string]$Upscaling,
+    [ValidateSet('0','1')][string]$FG,
+    [ValidateSet('0','1')][string]$FGDebug,
+    [ValidateSet('0','1')][string]$Som,
+    [ValidateSet('jogavel','dlss')][string]$Build,
+    [ValidateSet('0','1')][string]$Chao,
+    [ValidateSet('0','1')][string]$Mnk,
+    [string]$Nome,
+    [ValidateSet('entrar','sair','continuar','parar-agora','participar','convite')][string]$Ajuda,
+    [string]$Jogo,
+    [string]$PlacaFingida, [string]$HagsFingido
+)
+
+$Pasta = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Padrao = [ordered]@{ Modo='jogar'; Console='S'; RT='0'; Upscaling='propria'; FG='0'; FGDebug='1'; Som='1'; Build='jogavel'; Chao='0'; Mnk='0'; Nome='' }
+$UrlComoUsar = 'https://github.com/LeonardoS11/Vitoria-BBH'   # repositório público do kit (COMO-USAR.md)
+$RegexNome = '^[A-Za-z0-9 _-]{1,24}$'   # o mesmo que o kit aceita (Initialize-Multiplayer)
+
+# ================================================================ layout (o ÚNICO lugar com caminhos)
+function Get-Layout {
+    $worker = Join-Path $Pasta 'worker.ps1'; $comum = Join-Path $Pasta 'comum.ps1'
+    if ((Test-Path -LiteralPath $worker) -and (Test-Path -LiteralPath $comum)) {
+        # Contrato do kit 17 (nota kit-layout-para-launcher.md): o launcher só chama o worker.ps1; exe, variáveis e
+        # perfil vêm assinados do servidor do kit. config.json desta pasta é do kit: as preferências vão em launcher.json.
+        $L = [ordered]@{ Tipo = 'kit'; Raiz = $Pasta; Prefs = (Join-Path $Pasta 'launcher.json')
+            Worker = $worker; CmdIniciar = (Join-Path $Pasta 'iniciar.cmd'); Versao = ''; TemAgente = $false; TemNomeOnline = $false; TemAbrir = $false; TemComponentes = $false }
+        try { $m = [regex]::Match([IO.File]::ReadAllText($comum), '(?m)^\$script:KitVersao\s*=\s*(\d+)'); if ($m.Success) { $L.Versao = $m.Groups[1].Value } } catch {}
+        try { $w = [IO.File]::ReadAllText($worker); $L.TemAgente = $w -match '\$Agente\b'; $L.TemNomeOnline = $w -match '\$NomeOnline\b'; $L.TemAbrir = $w -match "'abrir'"; $L.TemComponentes = $w -match '\$Componentes\b' } catch {}
+        return [pscustomobject]$L
+    }
+    # PC de quem organiza: o layout inteiro vem de launcher.local.json (não publicado). Campos:
+    #   Testar ExeJogavel NomeJogavel | ExeDlss NomeDlss DlssFsr (versão com DLSS FIXA, sem escolher a mais nova)
+    #   ExeUnico NomeUnico UnicoFsr (se ExeUnico vier preenchido, ele é o único exe: as opções viram só variáveis)
+    #   MnkIni Streamline FidelityFX BaixarStreamline BaixarFidelityFX CacheDir DataDir Trinco MpScript MpPreciso[]
+    $arq = Join-Path $Pasta 'launcher.local.json'
+    if (-not (Test-Path -LiteralPath $arq)) { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = '' } }
+    try { $j = Get-Content -LiteralPath $arq -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop }
+    catch { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = "launcher.local.json inválido: $($_.Exception.Message)" } }
+    $L = [ordered]@{ Tipo = 'local'; Prefs = (Join-Path $Pasta 'config.json'); MpLog = (Join-Path $Pasta 'multiplayer.log') }
+    foreach ($k in 'Testar', 'GameDir', 'ExeJogavel', 'NomeJogavel', 'ExeDlss', 'NomeDlss', 'ExeUnico', 'NomeUnico', 'MnkIni', 'Streamline', 'FidelityFX',
+                   'BaixarStreamline', 'BaixarFidelityFX', 'CacheDir', 'DataDir', 'Trinco', 'MpScript') { $L[$k] = [string]$j.$k }
+    $L.DlssFsr = [bool]$j.DlssFsr; $L.UnicoFsr = [bool]$j.UnicoFsr; $L.MpPreciso = @($j.MpPreciso | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    if (-not $L.NomeJogavel) { $L.NomeJogavel = 'jogável' }; if (-not $L.NomeUnico) { $L.NomeUnico = 'única' }
+    $falta = @('Testar', 'ExeJogavel', 'CacheDir', 'DataDir', 'Trinco', 'Streamline', 'FidelityFX' | Where-Object { -not $L[$_] })
+    if ($falta) { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = "launcher.local.json sem: $($falta -join ', ')" } }
+    $L.Raiz = Split-Path $L.Testar -Parent
+    [pscustomobject]$L
+}
+$L = Get-Layout
+$Marca = 'usuario jogando (launcher)'
+if ($L.Tipo -eq 'nenhum') {
+    $comoUsar = Join-Path $Pasta 'COMO-USAR.md'
+    $msg = "Abra o launcher de dentro da pasta do kit de testes: dê dois cliques em 'launcher.cmd' lá.`r`n`r`nComo usar: $(if (Test-Path -LiteralPath $comoUsar) {'COMO-USAR.md, nesta pasta, ou '})$UrlComoUsar"
+    if ($L.Erro) { $msg = "$($L.Erro)`r`n`r`n$msg" }
+    if ($Simular) { 'Layout:   nenhum'; $msg; return }
+    if ($Executar -or $InjetarMp) { return }
+    Add-Type -AssemblyName System.Windows.Forms
+    if (Test-Path -LiteralPath $comoUsar) {
+        if ([System.Windows.Forms.MessageBox]::Show("$msg`r`n`r`nAbrir o COMO-USAR agora?", 'GTA VI — victory', 'YesNo', 'Information') -eq 'Yes') { Start-Process $comoUsar }
+    } else { [void][System.Windows.Forms.MessageBox]::Show($msg, 'GTA VI — victory', 'OK', 'Information') }
+    return
+}
+
+# ================================================================ detecção (placa, builds, multiplayer, ajuda)
+function Get-BuildDlss {
+    # Versão com DLSS FIXA no launcher.local.json (hoje a d4, a testada no olho); nunca "a mais nova". Com exe único, não há troca.
+    if ($L.Tipo -ne 'local' -or $L.ExeUnico -or -not $L.ExeDlss -or -not (Test-Path -LiteralPath $L.ExeDlss)) { return $null }
+    [pscustomobject]@{ Nome = $(if ($L.NomeDlss) { $L.NomeDlss } else { 'com DLSS' }); Exe = $L.ExeDlss; Fsr = $L.DlssFsr }
+}
+# O exe que vai rodar tem a geração de quadros FSR 3 da AMD?
+function Test-ExeFsr { if ($L.ExeUnico) { $L.UnicoFsr } else { [bool]($script:Dlss -and $script:Dlss.Fsr) } }
+# Mouse e teclado: '' se dá para ligar, senão o motivo. Só no exe único (as builds z32/d4 não têm).
+function Get-MnkFalta {
+    if ($L.Tipo -ne 'local') { return 'no kit, quem escolhe é quem organiza os testes' }
+    if (-not $L.ExeUnico) { return 'só na versão única do jogo (ainda não há uma)' }
+    if (-not $L.MnkIni -or -not (Test-Path -LiteralPath $L.MnkIni)) { return 'falta o arquivo de teclas (MnkIni)' }
+    ''
+}
+
+function Get-Placa {
+    if ($PlacaFingida) { $nomes = @($PlacaFingida) }
+    else { $nomes = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+    $nv = $nomes | Where-Object { $_ -match 'NVIDIA' } | Select-Object -First 1
+    if ($HagsFingido -ne '') { $hags = $HagsFingido }
+    else { $hags = [string](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue).HwSchMode }
+    [pscustomobject]@{
+        Nome    = $(if ($nv) { $nv } elseif ($nomes) { $nomes[0] } else { '(não encontrada)' })
+        Rtx     = [bool]($nv -and $nv -match 'RTX')
+        Rtx4050 = [bool]($nv -and $nv -match 'RTX\s+[45]0[5-9]0')
+        Hags    = $hags   # '2' ligado, '1' desligado, '' não informado
+    }
+}
+$script:Placa = Get-Placa
+$script:Dlss  = Get-BuildDlss
+
+function Get-Suporte {
+    $p = $script:Placa; $d = $script:Dlss
+    $s = [ordered]@{ Dlss = $true; DlssPorque = ''; Fg = $true; FgPorque = ''; FgTipo = '' }
+    if ($L.Tipo -eq 'kit')           { $s.Dlss = $false; $s.DlssPorque = 'no kit, quem escolhe é quem organiza os testes' }
+    elseif (-not $p.Rtx)             { $s.Dlss = $false; $s.DlssPorque = 'precisa de placa NVIDIA RTX' }
+    elseif (-not $d -and -not $L.ExeUnico) { $s.Dlss = $false; $s.DlssPorque = 'a versão com DLSS deste PC não foi encontrada' }
+    elseif (-not (Test-Path (Join-Path $L.Streamline 'sl.interposer.dll'))) { $s.Dlss = $false; $s.DlssPorque = 'faltam as DLLs da NVIDIA: baixe na aba Componentes opcionais' }
+    $fsrExe = Test-ExeFsr
+    $temFsr = $fsrExe -and (Test-Path -LiteralPath $L.FidelityFX)
+    if (-not $s.Dlss) { $s.Fg = $false; $s.FgPorque = $(if ($L.Tipo -eq 'kit') { $s.DlssPorque } else { 'precisa do DLSS' }) }
+    elseif ($p.Rtx4050 -and $p.Hags -eq '2') { $s.FgTipo = 'DLSS Frame Generation (NVIDIA)' }
+    elseif ($temFsr) {
+        $s.FgTipo = if ($p.Rtx4050 -and $p.Hags -eq '') { 'DLSS Frame Generation se o Windows deixar (agendamento de GPU por hardware); senão FSR 3 da AMD' }
+                    elseif ($p.Rtx4050) { 'FSR 3 da AMD (o da NVIDIA pede o agendamento de GPU por hardware ligado no Windows)' }
+                    else { 'FSR 3 da AMD (o da NVIDIA só existe nas RTX 40/50)' }
+    }
+    elseif (-not $fsrExe) { $s.Fg = $false; $s.FgPorque = $(if ($p.Rtx4050) { 'ligue o agendamento de GPU por hardware no Windows (Configurações > Tela > Gráficos)' } else { 'a da NVIDIA só existe nas RTX 40/50 e esta versão do jogo não tem a da AMD' }) }
+    elseif ($p.Rtx4050) { $s.Fg = $false; $s.FgPorque = 'ligue o agendamento de GPU por hardware no Windows (Configurações > Tela > Gráficos), ou baixe o FidelityFX da AMD na aba Componentes opcionais' }
+    else { $s.Fg = $false; $s.FgPorque = 'a da NVIDIA só existe nas RTX 40/50; para a da AMD, baixe o FidelityFX na aba Componentes opcionais' }
+    [pscustomobject]$s
+}
+
+# ================================================================ componentes opcionais (DLLs dos fabricantes)
+# Não vêm no kit nem no repositório (licença dos fabricantes): cada PC baixa a sua cópia, só por clique da pessoa e depois
+# do aceite da licença. O download é SEMPRE o caminho fixado (origem oficial, versão fixa, SHA-256 do zip e das DLLs,
+# Authenticode do fabricante; se algo falhar, apaga): baixar-streamline/fidelityfx.ps1 no PC local, "worker.ps1 -Baixar" no kit.
+$Pacotes = [ordered]@{
+    streamline = [pscustomobject]@{ Id = 'streamline'; Curto = 'DLSS (NVIDIA Streamline)'; Fabricante = 'NVIDIA'
+        Nome = 'NVIDIA Streamline SDK'; Versao = '2.14.16 (DLSS 310.9.16)'; Tamanho = '263 MB para baixar; ficam 8 DLLs (67 MB)'
+        Origem = 'github.com/NVIDIA-RTX/Streamline, release v2.14.16 (conta oficial da NVIDIA no GitHub)'
+        Licenca = 'NVIDIA RTX SDKs License'; LicencaUrl = 'https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt'
+        Assinante = 'NVIDIA Corporation'; Serve = 'Libera o DLSS (Qualidade, Equilibrado, Desempenho) e a geração de quadros da NVIDIA (RTX 40/50).' }
+    fidelityfx = [pscustomobject]@{ Id = 'fidelityfx'; Curto = 'FSR 3 (AMD FidelityFX)'; Fabricante = 'AMD'
+        Nome = 'AMD FidelityFX SDK'; Versao = '2.4.0'; Tamanho = '28 MB (2 DLLs)'
+        Origem = 'github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, versão v2.4.0 (conta oficial da AMD no GitHub)'
+        Licenca = 'licença do AMD FidelityFX SDK'; LicencaUrl = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md'
+        Assinante = 'Advanced Micro Devices'; Serve = 'Geração de quadros FSR 3 nas placas RTX sem a da NVIDIA (RTX 20/30, ou 40/50 sem o agendamento de GPU por hardware). Funciona junto com o DLSS.' }
+}
+# '' se o pacote serve para esta placa, senão o motivo.
+function Get-AplicaPacote([string]$id) {
+    if (-not $script:Placa.Rtx) { return $(if ($id -eq 'streamline') { 'o DLSS precisa de placa NVIDIA RTX' } else { 'a geração de quadros funciona junto com o DLSS, que precisa de placa NVIDIA RTX' }) }
+    ''
+}
+# Conferência sem rede, no PC local: os mesmos SHA-256 fixados no script de download (lidos de lá: uma fonte só) e a assinatura.
+function Test-PacoteLocal($pac, [string]$bin, [string]$script) {
+    $esp = @{}
+    foreach ($m in [regex]::Matches([IO.File]::ReadAllText($script), "'([\w.]+\.dll)'\s*=\s*'([0-9a-f]{64})'")) { $esp[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $tem = @(Get-ChildItem -LiteralPath $bin -File -Force -ErrorAction SilentlyContinue)
+    if (-not $tem.Count) { return 'falta' }
+    if (-not $esp.Count -or $tem.Count -ne $esp.Count) { return 'invalido' }
+    foreach ($f in $tem) {
+        if (-not $esp.ContainsKey($f.Name)) { return 'invalido' }
+        if ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower() -ne $esp[$f.Name]) { return 'invalido' }
+        $a = Get-AuthenticodeSignature -LiteralPath $f.FullName
+        if ($a.Status -ne 'Valid' -or $a.SignerCertificate.Subject -notmatch "CN=$([regex]::Escape($pac.Assinante))") { return 'invalido' }
+    }
+    'ok'
+}
+# Estado de cada pacote (guardado até a próxima invalidação: conferir assinaturas custa ~1 s).
+# Estado: ok | falta | invalido | '' (não deu para saber). Pode = dá para baixar por aqui.
+function Get-EstadoPacotes {
+    if ($script:PacCache) { return $script:PacCache }
+    $r = [ordered]@{}
+    $kitJ = $null; $kitPorque = ''
+    if ($L.Tipo -eq 'kit') {
+        if ($env:LAUNCHER_COMPONENTES_FINGIDO) { $kitJ = $env:LAUNCHER_COMPONENTES_FINGIDO | ConvertFrom-Json }
+        elseif (-not $L.TemComponentes) { $kitPorque = 'este kit ainda não baixa componentes pelo launcher (chega numa atualização do kit)' }
+        else {
+            try {
+                $saida = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Componentes 2>$null
+                $j = @($saida) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
+                if ($j) { $kitJ = $j | ConvertFrom-Json }
+            } catch {}
+            if (-not $kitJ) { $kitPorque = 'não consegui ler o estado dos componentes no kit' }
+        }
+        if ($kitJ -and -not $kitJ.configurado) { $kitPorque = 'o kit ainda não tem pasta de trabalho: entre na fila de testes uma vez (ou abra o iniciar.cmd)' }
+    }
+    foreach ($pac in $Pacotes.Values) {
+        $e = [ordered]@{ Estado = ''; Bin = ''; Destino = ''; Aplica = (Get-AplicaPacote $pac.Id); Pode = $false; Porque = ''; Comando = '' }
+        if ($L.Tipo -eq 'kit') {
+            if ($kitJ) { $k = $kitJ.($pac.Id); if ($k) { $e.Estado = [string]$k.estado; $e.Bin = [string]$k.pasta; if ($e.Bin) { $e.Destino = Split-Path $e.Bin -Parent } } }
+            $e.Pode = -not $kitPorque; $e.Porque = $kitPorque
+            if (-not $e.Destino) { $e.Destino = 'pasta de trabalho do kit' }
+            $e.Comando = "powershell -NoProfile -ExecutionPolicy Bypass -File '$($L.Worker)' -Baixar $($pac.Id) -AceitoLicenca"
+        } else {
+            $e.Bin = if ($pac.Id -eq 'streamline') { $L.Streamline } else { $L.FidelityFX }
+            $e.Destino = Split-Path $e.Bin -Parent
+            $scr = if ($pac.Id -eq 'streamline') { $L.BaixarStreamline } else { $L.BaixarFidelityFX }
+            if (Test-Path -LiteralPath $scr) { $e.Estado = Test-PacoteLocal $pac $e.Bin $scr; $e.Pode = $true; $e.Comando = "powershell -NoProfile -ExecutionPolicy Bypass -File '$scr' -Destino '$($e.Destino)'" }
+            else { $e.Porque = "não achei o script de download ($scr)" }
+        }
+        $r[$pac.Id] = [pscustomobject]$e
+    }
+    $script:PacCache = $r; $r
+}
+function Get-TextoPacote($pac, $e) {
+    if ($script:Baixando -and $script:Baixando.Id -eq $pac.Id) { return 'Baixando e conferindo... (pode levar alguns minutos)' }
+    $t = switch ($e.Estado) { 'ok' { 'Instalado e conferido' } 'falta' { 'Faltando' } 'invalido' { 'Instalado, mas não passou na conferência: baixe de novo' } default { 'Estado desconhecido' } }
+    if ($e.Aplica) { $t = "Não se aplica a esta placa: $($e.Aplica)$(if ($e.Estado -eq 'ok') {' (está instalado)'})" }
+    elseif (-not $e.Pode -and $e.Estado -ne 'ok') { $t += " · $($e.Porque)" }
+    $t
+}
+
+# Multiplayer disponível aqui? Devolve '' se sim, senão o motivo.
+function Get-MpFalta {
+    if ($L.Tipo -eq 'kit') {
+        if (-not $L.TemNomeOnline) { return 'este kit é antigo para o launcher (entre na fila de testes uma vez para ele se atualizar)' }
+        if ($L.TemAbrir) { $a = Get-EstadoAgente; if ($a -and $a.classe -eq 'aberta') { return 'multiplayer só para convidados por enquanto' } }
+        return ''
+    }
+    if (-not $L.MpScript) { return 'o multiplayer não está configurado neste PC' }
+    $f = @(@($L.MpScript) + $L.MpPreciso | Where-Object { -not (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    if ($f) { return "faltam arquivos do multiplayer: $($f -join ', ')" }
+    ''
+}
+
+# Fila de testes = o agente do kit (o mesmo do iniciar.cmd). Só existe no layout kit; o estado vem de
+# "worker.ps1 -Agente estado" (uma linha JSON, sem rede). $env:LAUNCHER_ESTADO_FINGIDO (JSON) só para -Simular/testes.
+function Get-EstadoAgente {
+    if ($env:LAUNCHER_ESTADO_FINGIDO) { return ($env:LAUNCHER_ESTADO_FINGIDO | ConvertFrom-Json) }
+    # Cada consulta abre um powershell (~0,5–1 s): guarda o resultado por 3 s para a janela não travar.
+    if ($script:EstadoCache -and ((Get-Date) - $script:EstadoCacheEm).TotalSeconds -lt 3) { return $script:EstadoCache }
+    $r = $null
+    try {
+        $saida = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Agente estado 2>$null
+        $j = @($saida) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
+        if ($j) { $r = $j | ConvertFrom-Json }
+    } catch {}
+    $script:EstadoCache = $r; $script:EstadoCacheEm = Get-Date
+    $r
+}
+
+function Get-EstadoAjuda {
+    # Agente: desligado | ligado | saindo (termina a medição e sai) | parando (parar-agora / parar.cmd).
+    # Acao = o que o botão principal faz: entrar (-Agente ligar), sair (-Agente desligar), continuar (-Agente ligar, cancela a saída), '' (esperar).
+    $e = [ordered]@{ Disponivel = $false; Porque = ''; Agente = ''; Acao = ''; PodePararAgora = $false; Medindo = $false; Jogando = $false; Configurado = $true; Texto = ''; Erro = ''
+                     Classe = ''; Novo = $false; Espera = 0; Pastas = $true }
+    if ($L.Tipo -ne 'kit') { $e.Porque = 'neste PC não há o kit de testes instalado (aqui é onde as medições são organizadas)'; return [pscustomobject]$e }
+    if (-not $L.TemAgente) { $e.Porque = 'este kit é antigo para o launcher; abra o iniciar.cmd uma vez para ele se atualizar'; return [pscustomobject]$e }
+    $a = Get-EstadoAgente
+    if (-not $a) { $e.Porque = 'não consegui ler o estado do kit'; return [pscustomobject]$e }
+    $e.Disponivel = $true; $e.Configurado = [bool]$a.configurado; $e.Jogando = [bool]$a.jogando
+    $e.Agente = [string]$a.agente; $e.Medindo = $a.situacao -eq 'medindo'
+    # Kit 18 (modo aberto): classe '' = este PC ainda não participa (sem token) -> oferecer "Participar sem convite".
+    $e.Classe = [string]$a.classe; $e.Novo = $L.TemAbrir -and $e.Classe -eq ''
+    try { $e.Espera = [int]$a.espera } catch {}
+    # Kit 18: pastas = jogo (com o exe) e trabalho ok. Sem elas, "Participar" pede a pasta do jogo antes do abrir.
+    $e.Pastas = if ($null -ne $a.pastas) { [bool]$a.pastas } else { $e.Configurado }
+    $e.Acao = switch ($e.Agente) { 'desligado' { 'entrar' } 'ligado' { 'sair' } 'saindo' { 'continuar' } default { '' } }
+    $e.PodePararAgora = $e.Agente -eq 'saindo' -or ($e.Agente -eq 'ligado' -and $e.Medindo)
+    $det = [string]$a.detalhe
+    $desde = ''; try { if ($a.desde) { $desde = ([datetime]$a.desde).ToString('HH:mm') } } catch {}
+    $e.Texto = switch ($e.Agente) {
+        'parando' { 'Parando: fechando o jogo e saindo da fila...' }
+        'saindo'  { "Saindo da fila ao fim da tarefa atual$(if ($det) {": $det"})" }
+        'ligado'  {
+            switch ($a.situacao) {
+                'medindo'    { "Rodando tarefa: $det$(if ($desde) {" (desde $desde)"})" }
+                'esperando'  { 'Na fila, aguardando tarefa' }
+                'pausado'    { if ($e.Jogando) { 'Na fila, em pausa enquanto você joga' } else { "Na fila, em pausa$(if ($det) {": $det"})" } }
+                'preparando' { "Na fila, preparando$(if ($det) {": $det"})" }
+                'enviando'   { 'Na fila, enviando resultados' }
+                'iniciando'  { "Entrando na fila$(if ($det) {": $det"} else {'...'})" }
+                'lote'       { 'Rodando um lote de testes' }
+                'fila de espera' { "Na lista de espera para participar$(if ($e.Espera -gt 0) {": posição $($e.Espera)"} elseif ($det) {": $det"}). O kit tenta de novo sozinho a cada 30 minutos." }
+                default      { "Na fila$(if ($det) {": $det"})" }
+            }
+        }
+        default   { 'Fora da fila' }
+    }
+    if ($a.agente -eq 'desligado' -and $a.erro) { $e.Erro = [string]$a.erro }
+    [pscustomobject]$e
+}
+
+# ================================================================ preferências
+function Read-Prefs {
+    $o = [ordered]@{}; foreach ($k in $Padrao.Keys) { $o[$k] = $Padrao[$k] }
+    try {
+        if (Test-Path -LiteralPath $L.Prefs) {
+            $j = Get-Content -LiteralPath $L.Prefs -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($k in $Padrao.Keys) { if ($null -ne $j.$k -and "$($j.$k)" -ne '') { $o[$k] = [string]$j.$k } }
+        }
+    } catch {}
+    $o
+}
+function Save-Prefs($o) { try { ([pscustomobject]$o | ConvertTo-Json) | Set-Content -LiteralPath $L.Prefs -Encoding UTF8 } catch {} }
+
+# ================================================================ opções -> chamada (modo jogar/multiplayer local)
+function Resolve-Opcoes($entrada) {
+    $o = [ordered]@{}; foreach ($k in $Padrao.Keys) { $o[$k] = [string]$entrada[$k] }
+    $s = Get-Suporte; $notas = @()
+    if ($L.Tipo -eq 'kit') { return [pscustomobject]@{ Opcoes = $o; Notas = $notas; Suporte = $s } }
+    $ehDlss = $o.Upscaling -in 'quality','balanced','performance'
+    if ($ehDlss -and -not $s.Dlss) { $notas += "DLSS desligado: $($s.DlssPorque)."; $o.Upscaling = 'propria'; $ehDlss = $false }
+    if ($L.ExeUnico) { $o.Build = 'jogavel' }   # um exe só: as opções viram só variáveis
+    else {
+        if ($ehDlss) { $o.Build = 'dlss' }
+        if ($o.Build -eq 'dlss' -and -not $script:Dlss) { $notas += 'Versão com DLSS não encontrada: usando a jogável.'; $o.Build = 'jogavel' }
+    }
+    if ($o.FG -eq '1' -and -not $ehDlss) { if ($s.Dlss) { $notas += 'Geração de quadros só funciona com DLSS ligado: desligada.' }; $o.FG = '0' }
+    if ($o.FG -eq '1' -and -not $s.Fg) { $notas += "Geração de quadros desligada: $($s.FgPorque)."; $o.FG = '0' }
+    if ($o.Chao -eq '1' -and $o.Build -ne 'dlss' -and -not $L.ExeUnico) { $o.Chao = '0' }
+    if ($o.Chao -eq '1') { $notas += 'Chão alternativo é EXPERIMENTAL: risco medido de perder a placa na entrada do mundo e decalques piscando.' }
+    if ($o.Mnk -eq '1') { $mf = Get-MnkFalta; if ($mf) { $notas += "Mouse e teclado desligado: $mf."; $o.Mnk = '0' } }
+    [pscustomobject]@{ Opcoes = $o; Notas = $notas; Suporte = $s }
+}
+
+function Get-Chamada($o) {
+    # Receita da z32 (igual em jogar-z32/d2/d4), sem as chaves de upscaling, que dependem da escolha.
+    $z = @{ VICTORY_CACHE_DIR=$L.CacheDir; VICTORY_DATA_DIR=$L.DataDir
+            VICTORY_TEXTURE_NO_WAIT='0'; VICTORY_RELAY='2'; VICTORY_WIDE_BACK='1'; VICTORY_CARD_REHASH_RUNS='1'; VICTORY_JOIN_COPIES='1'
+            VICTORY_INDIRECT_WINDOW='1'; VICTORY_RELAY_COPY='1'; VICTORY_CARD_STEPS='1'; VICTORY_INDIRECT_BATCH='2'; VICTORY_MAP_THREADS='1'
+            VICTORY_TITLE_PRIORITIES='0'; VICTORY_CARD_AWAKE='1'; VICTORY_SHOW_AFTER='1'; VICTORY_AMBIENT='0.8'; VICTORY_D3D12_DRED='light'
+            VICTORY_SKIP_PIPELINES='rt_off'; VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'; VICTORY_UPLOAD_AHEAD='1'; VICTORY_PIPELINE_WAIT_MS='10000'
+            VICTORY_DYNAMIC_SLOTS='524288'; VICTORY_BVH_MISS='1'
+            VICTORY_CARD_BUFFERS_MIN_KB='64'; VICTORY_CARD_BUFFERS_MB='1536'; VICTORY_COMPOSE='1'; VICTORY_VIEW_BYTES='0'
+            VICTORY_EARLY_TABLES='16'; VICTORY_SUBMIT_FRAMES='2'; VICTORY_PIPELINE_BOOK='1'; VICTORY_FILL_FORWARD='1'; VICTORY_CARD_STEPS_LEARN='0'; VICTORY_PLACED_ORDER='1'; VICTORY_PORT_DESCRIPTORS='1'; VICTORY_PORT_GUARD='1'; VICTORY_PORT_JOURNAL='1'; VICTORY_BAKE_SOURCES='1'; VICTORY_SKIP_WC_BACK='1'; VICTORY_AMBIENT_SPECULAR='0.5' }
+    switch ($o.Upscaling) {
+        'propria' { $z.VICTORY_OWN_UPSCALER = '1'; $z.VICTORY_RENDER_SCALE = '0.6667' }   # z32 / d* -SemDlss
+        'cheia'   { $z.VICTORY_OWN_UPSCALER = '1' }                                       # z32 -ResolucaoCheia
+        default   {                                                                       # d* -Modo <x> [-GerarQuadros]
+            $z.VICTORY_STREAMLINE_DIR = $L.Streamline; $z.VICTORY_DLSS = $o.Upscaling
+            if ($o.FG -eq '1') {
+                $z.VICTORY_FRAMEGEN = '1'
+                if (Test-ExeFsr) { $z.VICTORY_FSR_FRAMEGEN = '1'; $z.VICTORY_FIDELITYFX_DIR = $L.FidelityFX }
+                if ($o.FGDebug -eq '0') { $z.VICTORY_FG_DEBUG = '0' }   # ligado sozinho nas builds diag
+            }
+        }
+    }
+    if ($o.RT -eq '1')   { $z.VICTORY_SKIP_PIPELINES = 'none' }   # sem o corte dos shaders de ray tracing
+    if ($o.Chao -eq '1') { $z.VICTORY_REMAP_SYNC = '0' }          # d* -SemRemapSync
+    if ($o.Mnk -eq '1')  { $z.VICTORY_MNK_BINDINGS = $L.MnkIni }   # jogar-mnk: teclas do arquivo; cursor preso, Alt-Tab solta
+    if ($L.ExeUnico) { $exe = $L.ExeUnico; $nb = $L.NomeUnico }
+    elseif ($o.Build -eq 'dlss') { $exe = $script:Dlss.Exe; $nb = $script:Dlss.Nome }
+    else { $exe = $L.ExeJogavel; $nb = $L.NomeJogavel }
+    [pscustomobject]@{
+        Exe = $exe; Build = $nb
+        Console = $(if ($o.Console -eq 'X') { 'series-x' } else { 'series-s' }); ComSom = ($o.Som -eq '1'); Extra = $z
+    }
+}
+
+# ================================================================ preparar o jogo (PC local; no kit será o -PrepararJogo do worker)
+# 1) "victory shaders <jogo>": traduz todos os shaders para o cache (uns 2 min; uma vez por versão do tradutor).
+# 2) "victory warm --used": cria os pipelines que partidas anteriores usaram — só quando o cache tem histórico
+#    (pipelines\known-pipelines.bin). Nada de lista distribuída: pré-popular a partir de lista piorou o pior quadro.
+# Pausar = encerrar o processo (e os filhos); continuar = rodar de novo: o cache e o warm-done.txt pulam o que já foi feito.
+# A marca "preparado" é por SHA-256 do exe, em preparado.json ao lado do launcher: exe novo => preparar de novo.
+$ArqPreparado = Join-Path $Pasta 'preparado.json'
+function Get-ShaExe([string]$exe) {
+    if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return '' }
+    $i = Get-Item -LiteralPath $exe; $k = "$exe|$($i.Length)|$($i.LastWriteTimeUtc.Ticks)"
+    if (-not $script:ShaCache) { $script:ShaCache = @{} }
+    if (-not $script:ShaCache.ContainsKey($k)) { $script:ShaCache[$k] = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower() }
+    $script:ShaCache[$k]
+}
+function Read-Preparado {
+    try { if (Test-Path -LiteralPath $ArqPreparado) { $p = Get-Content -LiteralPath $ArqPreparado -Raw -Encoding UTF8 | ConvertFrom-Json; return [pscustomobject]@{ feitos = @($p.feitos | Where-Object { $_ }); recusado = @($p.recusado | Where-Object { $_ }) } } } catch {}
+    [pscustomobject]@{ feitos = @(); recusado = @() }
+}
+function Save-Preparado($p) { try { ([pscustomobject]@{ feitos = @($p.feitos); recusado = @($p.recusado) } | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $ArqPreparado -Encoding UTF8 } catch {} }
+# Estado do preparo para um exe: Feito (registro) | Mudou (a mesma versão de nome já foi preparada com outro exe) | Historico.
+function Get-Preparo([string]$exe, [string]$nome) {
+    $e = [ordered]@{ Exe = $exe; Nome = $nome; Sha = ''; Feito = $null; Mudou = $false; Historico = $false; TotalShaders = 25800; Pode = $true; Porque = ''; Recusado = $false }
+    if ($L.Tipo -ne 'local') { $e.Pode = $false; $e.Porque = 'no kit, quem prepara é o próprio kit'; return [pscustomobject]$e }
+    $e.Sha = Get-ShaExe $exe
+    if (-not $e.Sha) { $e.Pode = $false; $e.Porque = "não achei o jogo em $exe" }
+    elseif (-not $L.GameDir -or -not (Test-Path -LiteralPath $L.GameDir)) { $e.Pode = $false; $e.Porque = 'falta a pasta do jogo (GameDir no launcher.local.json)' }
+    $p = Read-Preparado
+    $e.Feito = $p.feitos | Where-Object { $_.sha -eq $e.Sha -and $_.cache -eq $L.CacheDir } | Select-Object -Last 1
+    $e.Mudou = (-not $e.Feito) -and [bool]($p.feitos | Where-Object { $_.nome -eq $nome -and $_.cache -eq $L.CacheDir })
+    $t = $p.feitos | Where-Object { [int]$_.shaders -gt 0 } | Select-Object -Last 1; if ($t) { $e.TotalShaders = [int]$t.shaders }
+    $e.Historico = Test-Path -LiteralPath (Join-Path $L.CacheDir 'pipelines\known-pipelines.bin')
+    $e.Recusado = $e.Sha -and (@($p.recusado) -contains $e.Sha)
+    [pscustomobject]$e
+}
+function Get-TextoPreparo($e) {
+    if (-not $e.Pode) { return "Preparar o jogo: indisponível ($($e.Porque))." }
+    if ($e.Feito) { return "Jogo preparado para esta versão ($($e.Nome)) em $(([datetime]$e.Feito.quando).ToString('dd/MM HH:mm'))." }
+    if ($e.Mudou) { return "A versão do jogo ($($e.Nome)) mudou desde a última preparação: prepare de novo para evitar travadas." }
+    "Jogo não preparado ($($e.Nome)): a primeira partida pode travar enquanto compila. Prepare antes (uns minutos)."
+}
+function Add-Preparado($e, $res) {
+    $p = Read-Preparado
+    $p.feitos = @($p.feitos | Where-Object { -not ($_.sha -eq $e.Sha -and $_.cache -eq $L.CacheDir) })
+    $p.feitos += [pscustomobject]@{ sha = $e.Sha; exe = $e.Exe; nome = $e.Nome; cache = $L.CacheDir; quando = (Get-Date -Format s)
+        shaders = [int]$res.shaders.Feitos; shaders_s = [int]$res.shaders.Seg; warm = $(if ($res.warm) { [int]$res.warm.Feitos } else { 0 }); warm_s = $(if ($res.warm) { [int]$res.warm.Seg } else { 0 }) }
+    $p.feitos = @($p.feitos | Select-Object -Last 30); Save-Preparado $p
+}
+function Add-Recusado($e) { if (-not $e.Sha) { return }; $p = Read-Preparado; if (@($p.recusado) -notcontains $e.Sha) { $p.recusado = @(@($p.recusado) + $e.Sha | Select-Object -Last 30); Save-Preparado $p } }
+function Get-PlanoPreparo($e) { if ($e.Historico) { @('shaders', 'warm') } else { @('shaders') } }
+function Get-ArgsEtapa([string]$etapa) {
+    if ($etapa -eq 'shaders') { return @('shaders', "`"$($L.GameDir)`"") }
+    $a = @('warm', '--used'); if ($LimiteWarm -gt 0) { $a += @('--limit', "$LimiteWarm") }; $a
+}
+# Ambiente limpo: só VICTORY_CACHE_DIR e VICTORY_GAME_DIR, nada herdado. Prioridade abaixo do normal (os filhos herdam).
+function Start-Etapa($e, [string]$etapa) {
+    $base = Join-Path $env:TEMP "launcher-preparo-$etapa"; Remove-Item "$base.out", "$base.err" -ErrorAction SilentlyContinue
+    Get-ChildItem env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
+    $env:VICTORY_CACHE_DIR = $L.CacheDir; $env:VICTORY_GAME_DIR = $L.GameDir
+    try { $p = Start-Process -FilePath $e.Exe -ArgumentList (Get-ArgsEtapa $etapa) -WorkingDirectory (Split-Path $e.Exe -Parent) -WindowStyle Hidden -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err" -PassThru -ErrorAction Stop }
+    finally { Remove-Item env:VICTORY_CACHE_DIR, env:VICTORY_GAME_DIR -ErrorAction SilentlyContinue }
+    try { [void]$p.Handle } catch {}
+    try { $p.PriorityClass = 'BelowNormal' } catch {}
+    [pscustomobject]@{ Etapa = $etapa; Proc = $p; Out = "$base.out"; Err = "$base.err"; Inicio = (Get-Date) }
+}
+function Read-Etapa($j, $e) {
+    $txt = ''
+    foreach ($f in $j.Out, $j.Err) { try { $fs = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); try { $txt += (New-Object IO.StreamReader($fs)).ReadToEnd() + "`n" } finally { $fs.Dispose() } } catch {} }
+    $r = [ordered]@{ Etapa = $j.Etapa; Feitos = 0; Total = 0; Seg = [int]((Get-Date) - $j.Inicio).TotalSeconds; Fim = $j.Proc.HasExited; Codigo = $null; Resumo = ''; Nada = $false; Ultima = '' }
+    if ($j.Etapa -eq 'shaders') {
+        $r.Total = $e.TotalShaders
+        $m = [regex]::Matches($txt, '(\d+) shaders in the cache(, (\d+) do not translate)?, (\d+) s')
+        if ($m.Count) { $u = $m[$m.Count - 1]; $r.Feitos = [int]$u.Groups[1].Value
+            if ($u.Groups[2].Success) { $r.Total = $r.Feitos; $r.Resumo = "$($r.Feitos) shaders no cache ($($u.Groups[3].Value) não traduzem), $($u.Groups[4].Value) s" } }
+        if ($r.Feitos -gt $r.Total) { $r.Total = $r.Feitos }
+    } else {
+        $m = [regex]::Match($txt, '(\d+) to make'); if ($m.Success) { $r.Total = [int]$m.Groups[1].Value; if ($r.Total -eq 0) { $r.Nada = $true; $r.Resumo = 'nada a aquecer' } }
+        $m = [regex]::Matches($txt, '(\d+) of (\d+), (\d+) s'); if ($m.Count) { $u = $m[$m.Count - 1]; $r.Feitos = [int]$u.Groups[1].Value; $r.Total = [int]$u.Groups[2].Value }
+        $m = [regex]::Match($txt, '(\d+) made in (\d+) s'); if ($m.Success) { $r.Feitos = [int]$m.Groups[1].Value; $r.Resumo = "$($m.Groups[1].Value) pipelines criados em $($m.Groups[2].Value) s" }
+    }
+    if ($r.Fim) { $r.Codigo = $j.Proc.ExitCode }
+    $r.Ultima = @($txt -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s*(\+|No |At )' }) | Select-Object -Last 1
+    [pscustomobject]$r
+}
+function Test-EtapaOk($r) { [bool]($r.Fim -and ($r.Resumo -or $r.Nada) -and ($r.Codigo -eq 0 -or $null -eq $r.Codigo)) }
+function Stop-Etapa($j) { if ($j -and $j.Proc -and -not $j.Proc.HasExited) { & taskkill.exe /PID $j.Proc.Id /T /F 2>&1 | Out-Null } }
+function Format-Eta($r) {
+    if ($r.Feitos -le 0 -or $r.Total -le 0 -or $r.Feitos -ge $r.Total) { return '' }
+    $s = [int]($r.Seg / $r.Feitos * ($r.Total - $r.Feitos)); if ($s -lt 60) { "falta ~$s s" } else { "falta ~$([math]::Ceiling($s / 60)) min" }
+}
+
+# ================================================================ perfil sugerido (só sugestão; nunca troca sozinho)
+function Get-Memorias {
+    $ram = 0; try { $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 1) } catch {}
+    $vram = 0
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
+        $v = (Get-ItemProperty -LiteralPath $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+        if ($v -is [byte[]]) { $b = New-Object byte[] 8; [Array]::Copy($v, $b, [Math]::Min(8, $v.Length)); $v = [BitConverter]::ToUInt64($b, 0) }
+        if ($v) { $g = [math]::Round([double]$v / 1GB, 1); if ($g -gt $vram) { $vram = $g } } }
+    [pscustomobject]@{ RamGB = $ram; VramGB = $vram }
+}
+function Get-TextoPerfil {
+    if (-not $script:Mem) { $script:Mem = Get-Memorias }
+    $m = $script:Mem; $tem = "$([math]::Round($m.VramGB)) GB de vídeo, $([math]::Round($m.RamGB)) GB de RAM"
+    if ($m.VramGB -ge 11.5 -and $m.RamGB -ge 30) { return "Sugerido: Series S. X possível aqui ($tem), mas hoje bem mais lento." }
+    "Sugerido: Series S. O X pede 12 GB de vídeo e 32 GB de RAM (aqui: $tem)."
+}
+
+# ================================================================ textos
+$TxtRedeMp = 'Este é o único modo que usa a rede: enquanto o jogo estiver aberto, o seu nome e a posição/velocidade do seu personagem (10 vezes por segundo) vão para o servidor do multiplayer do projeto, que só repassa aos outros jogadores. Em Jogar e na fila de testes o jogo roda sem rede.'
+$TxtKitServidor = 'O kit, em qualquer modo, fala com o servidor de testes do projeto: pega a versão a usar e, quando o jogo fecha, manda o registro da sessão (sem arquivos seus).'
+$TxtFilaApoio = 'Empresta este PC para rodar medições do projeto enquanto você não joga.'
+$TxtAjuda = 'Na fila, este PC pega medições do projeto (o mesmo que o iniciar.cmd do kit): abre o jogo sozinho numa cena fixa, mede por uns 5 minutos e fecha, sem som. Enquanto mede, o PC fica ocupado; se você abrir o jogo, ele espera a medição acabar (até uns 6 minutos) e as medições ficam em pausa enquanto você joga.'
+$TxtAjudaEnvio = 'O que é enviado, por medição: números de desempenho (ms por quadro, tempo de GPU), as últimas linhas do log, três prints só da janela do jogo, a configuração do teste e a ficha da máquina (placa, memória de vídeo, driver, processador, RAM, versão do Windows, tipo de disco e resolução). Não sai nenhum arquivo seu nem do jogo, nem o nome de usuário ou do computador.'
+
+# Tela de entrada sem convite (kit 18; texto combinado com o kit, kit-modo-aberto-proposta.md item 6)
+$TxtAbertoTitulo = 'Ajudar a otimizar o GTA VI no PC'
+$TxtAberto = "Enquanto esta opção estiver ligada, o seu PC roda medições automáticas do jogo e manda os números para o nosso servidor.`r`n`r`n" +
+    "O que é enviado: modelo da placa de vídeo, do processador e quantidade de memória; versão do Windows e do driver de vídeo; os números de desempenho de cada medição; três imagens só da janela do jogo, reduzidas.`r`n`r`n" +
+    "O que não é enviado: seu nome, nome de usuário do Windows, nome do computador, seus arquivos, caminhos de pastas. O seu PC é identificado só por um código aleatório criado agora.`r`n`r`n" +
+    "Você pode sair a qualquer momento no botão Sair da fila: a medição em andamento termina e nada mais é enviado."
+$JogoExe = 'game_scarlett_master.exe'
+# Códigos de saída de "worker.ps1 -Agente abrir" (contrato do kit 18).
+function Get-TextoAbrir([int]$c) {
+    switch ($c) {
+        0 { 'Pronto: o kit ligou e está pedindo o código deste PC ao servidor. Acompanhe o estado nesta aba.' }
+        3 { "Falta a pasta do jogo (a que tem o $JogoExe). Clique em Entrar na fila de novo e escolha a pasta." }
+        # 4 e 5 não vêm do kit 18 (fechado/espera chegam pelo estado); ficam por segurança.
+        4 { 'As inscrições sem convite estão fechadas agora. Tente mais tarde, ou entre com um convite.' }
+        5 { 'Muita gente participando agora: este PC ficou na lista de espera e o kit tenta de novo sozinho a cada 30 minutos.' }
+        default { "O kit não conseguiu inscrever este PC (código $c). Tente de novo mais tarde." }
+    }
+}
+
+function Get-Resumo($r) {
+    $o = $r.Opcoes
+    if ($o.Modo -eq 'componentes') {
+        $ps = Get-EstadoPacotes
+        return (($Pacotes.Values | ForEach-Object { "$($_.Curto): $(Get-TextoPacote $_ $ps[$_.Id])" }) -join "`r`n") +
+            "`r`nSó baixa quando você clica em Baixar e aceita a licença do fabricante."
+    }
+    if ($o.Modo -eq 'ajudar') {
+        $e = Get-EstadoAjuda
+        if (-not $e.Disponivel) { return "Fila de testes indisponível: $($e.Porque)." }
+        $t = $e.Texto
+        if ($e.Acao -eq 'sair' -and $e.Medindo) { $t += "`r`nO PC está ocupado com a medição. Sair da fila espera ela terminar (até uns 6 minutos) e não perde nada." }
+        if ($e.Novo) { $t += "`r`nPrimeira vez: Entrar na fila mostra o que é enviado e pergunta se você quer participar (sem convite, ou com um convite)." }
+        elseif (-not $e.Configurado) { $t += "`r`nPrimeira vez: a janela do kit vai pedir a pasta do jogo, a pasta de trabalho e o convite." }
+        if ($e.Erro) { $t += "`r`nÚltimo erro: $($e.Erro)" }
+        return $t
+    }
+    if ($L.Tipo -eq 'kit') {
+        $t = if ($o.Modo -eq 'multiplayer') { "Multiplayer como '$($o.Nome)'" } else { 'Jogar' }
+        $t += ': versão para jogar definida por quem organiza os testes (o kit baixa e confere sozinho).'
+        $t += "`r`nSe uma medição estiver rodando, o jogo abre quando ela acabar (até uns 6 minutos)."
+        return $t
+    }
+    $c = Get-Chamada $o
+    $img = switch ($o.Upscaling) { 'propria' { 'escala própria 2/3' } 'cheia' { 'resolução cheia' } 'quality' { 'DLSS Qualidade' } 'balanced' { 'DLSS Equilibrado' } 'performance' { 'DLSS Desempenho' } }
+    $t = "$(if ($o.Modo -eq 'multiplayer') {"MULTIPLAYER como '$($o.Nome)' · "})Series $($o.Console) · $img · ray tracing $(if ($o.RT -eq '1') {'LIGADO'} else {'desligado'}) · som $(if ($c.ComSom) {'ligado'} else {'mudo'})"
+    if ($o.FG -eq '1') { $t += "`r`nGeração de quadros 2x: $($r.Suporte.FgTipo)$(if ($o.FGDebug -eq '1') {' · fps real × gerado no título'})" }
+    if ($o.Chao -eq '1') { $t += ' · CHÃO ALTERNATIVO (experimental: risco de perder a placa na entrada do mundo)' }
+    if ($o.Mnk -eq '1') { $t += ' · mouse e teclado (cursor preso; Alt-Tab solta)' }
+    $t += "`r`nVersão: $($c.Build)  ($($c.Exe))"
+    if ($r.Notas) { $t += "`r`n" + ($r.Notas -join ' ') }
+    $t
+}
+
+function Format-Simulacao($r) {
+    $o = $r.Opcoes
+    $linhas = @("Layout:   $($L.Tipo)$(if ($L.Tipo -eq 'kit') {" (kit $($L.Versao), pasta $($L.Raiz))"})", "Modo:     $($o.Modo)")
+    if ($o.Modo -eq 'componentes') {
+        $ps = Get-EstadoPacotes
+        foreach ($pac in $Pacotes.Values) {
+            if ($Pacote -and $Pacote -ne $pac.Id) { continue }
+            $e = $ps[$pac.Id]
+            $linhas += "Pacote:   $($pac.Nome) $($pac.Versao) ($($pac.Fabricante)) — $($pac.Serve)"
+            $linhas += "  Estado:  $(Get-TextoPacote $pac $e)"
+            $linhas += "  Pasta:   $(if ($e.Bin) {$e.Bin} else {$e.Destino})"
+            if ($e.Aplica) { $linhas += '  Botão:   Baixar desligado (não se aplica a esta placa)'; continue }
+            if (-not $e.Pode) { $linhas += "  Botão:   Baixar desligado ($($e.Porque))"; continue }
+            $linhas += "  Botão:   '$(if ($e.Estado -eq 'ok') {'Instalado'} elseif ($e.Estado -eq 'invalido') {'Baixar de novo'} else {'Baixar'})'$(if ($e.Estado -eq 'ok') {' (desligado)'})"
+            $linhas += "  Antes:   tela de consentimento: fabricante $($pac.Fabricante); $($pac.Nome) $($pac.Versao); $($pac.Tamanho); origem $($pac.Origem); destino $($e.Destino);"
+            $linhas += "           licença '$($pac.Licenca)' ($($pac.LicencaUrl)) e a caixa 'Li e aceito'. Sem o aceite, não baixa."
+            $linhas += "  Baixaria: $($e.Comando)   (oculto; saída num registro temporário)"
+            $linhas += "  Confere: SHA-256 fixo$(if ($pac.Id -eq 'streamline') {' do zip e'}) de cada DLL + assinatura Authenticode de '$($pac.Assinante)'; se falhar, o script apaga a pasta bin$(if ($L.Tipo -eq 'local') {' e o launcher apaga o zip baixado'}) e mostra o erro."
+        }
+        $linhas += 'Rede:     nenhuma nesta simulação; o download só acontece pelo botão, depois do aceite.'
+        return $linhas -join "`r`n"
+    }
+    if ($o.Modo -eq 'preparar') {
+        if ($L.Tipo -ne 'local') { $linhas += 'Preparar: no kit, quem prepara é o próprio kit (worker -PrepararJogo, kit 19).'; return $linhas -join "`r`n" }
+        $c = Get-Chamada $o; $e = Get-Preparo $c.Exe $c.Build
+        $linhas += "Exe:      $($c.Exe)  ($($c.Build); SHA-256 $(if ($e.Sha) {$e.Sha.Substring(0, 16) + '…'} else {'?'}))"
+        $linhas += "Estado:   $(Get-TextoPreparo $e)"
+        if (-not $e.Pode) { return $linhas -join "`r`n" }
+        $linhas += "Cache:    $($L.CacheDir)   (histórico de partidas: $(if ($e.Historico) {'sim'} else {'não'}))"
+        $linhas += "Trinco:   pega $($L.Trinco) antes (só se livre e sem victory.exe vivo); solta ao terminar ou pausar"
+        $linhas += 'Ambiente: só VICTORY_CACHE_DIR e VICTORY_GAME_DIR (nenhuma VICTORY_* herdada); prioridade abaixo do normal'
+        $n = 1
+        foreach ($et in Get-PlanoPreparo $e) {
+            $linhas += "Etapa ${n}:  & '$($c.Exe)' $((Get-ArgsEtapa $et) -join ' ')   $(if ($et -eq 'shaders') {"(traduz ~$($e.TotalShaders) shaders; ~2 min aqui)"} else {'(pipelines que partidas anteriores usaram)'})"; $n++
+        }
+        if (-not $e.Historico) { $linhas += 'Pula:     warm --used (o cache ainda não tem partidas; fica para depois de jogar)' }
+        $linhas += "Marca:    $ArqPreparado  (sha do exe + cache; exe novo = preparar de novo)"
+        $linhas += 'Pausar:   encerra o processo (e os filhos) e solta o trinco; Continuar roda a etapa de novo, pulando o que o cache já tem'
+        return $linhas -join "`r`n"
+    }
+    if ($o.Modo -eq 'ajudar') {
+        $e = Get-EstadoAjuda
+        if (-not $e.Disponivel) { $linhas += "Indisponível: $($e.Porque)."; return $linhas -join "`r`n" }
+        $linhas += "Estado:   $($e.Texto)$(if ($e.Erro) {" (último erro: $($e.Erro))"})"
+        $acao = if ($Ajuda) { $Ajuda } else { $e.Acao }
+        if ($acao -eq 'entrar' -and $e.Novo) {
+            $linhas += "Classe:   este PC ainda não participa (sem token). 'Entrar na fila' abre a tela '$TxtAbertoTitulo' com [Participar] [Tenho um convite] [Agora não]."
+            $linhas += ($TxtAberto -split "`r`n" | Where-Object { $_ } | ForEach-Object { "  | $_" })
+            $acao = 'participar'
+        }
+        switch ($acao) {
+            'participar'  {
+                if (-not $L.TemAbrir) { $linhas += 'Participar: este kit não tem o modo sem convite (precisa do kit 18).'; break }
+                $linhas += "Pastas:   $(if ($e.Pastas) {'jogo e trabalho já configurados no kit'} else {'faltam: a janela pede a pasta do jogo antes (trabalho = padrão do kit)'})"
+                $pj = if ($Jogo) { $Jogo } elseif ($e.Pastas) { '' } else { '<pasta escolhida na janela>' }
+                if ($Jogo -and -not (Test-Path -LiteralPath (Join-Path $Jogo $JogoExe))) { $linhas += "Participar: recusado antes de chamar o kit: '$Jogo' não tem o $JogoExe."; break }
+                $linhas += "Participar: powershell -File '$($L.Worker)' -Agente abrir$(if ($pj) {" -Jogo '$pj'"})   (oculto; $(if ($pj) {"o launcher confere o $JogoExe na pasta; "})sem -Trabalho = padrão do kit)"
+                $linhas += 'Resultado: saída 0 = na fila; 3 = falta a pasta do jogo; 4 = inscrições sem convite fechadas; 5 = lista de espera (o kit tenta de novo a cada 30 min)'
+                $linhas += "Convite:  botão 'Tenho um convite' = Start-Process '$($L.CmdIniciar)'"
+            }
+            'convite'     { $linhas += "Convite:  Start-Process '$($L.CmdIniciar)'   (console do kit: pastas e convite)" }
+            'entrar'      { if (-not $e.Configurado) { $linhas += "Entrar:   Start-Process '$($L.CmdIniciar)'   (primeira configuração no console do kit)" }
+                            else { $linhas += "Entrar:   powershell -File '$($L.Worker)' -Agente ligar   (o kit abre o agente minimizado, igual ao iniciar.cmd)" } }
+            'sair'        { $linhas += "Sair:     powershell -File '$($L.Worker)' -Agente desligar   (limpo: $(if ($e.Medindo) {'termina a medição atual, envia o resultado e sai sozinho'} else {'sai em ~1 s'}))" }
+            'continuar'   { $linhas += "Continuar: powershell -File '$($L.Worker)' -Agente ligar   (cancela a saída; segue na fila)" }
+            'parar-agora' { $linhas += "Parar agora: powershell -File '$($L.Worker)' -Agente parar-agora   (só com confirmação: fecha o jogo, a medição em andamento é descartada e a tarefa volta para a fila)" }
+            default       { $linhas += 'Botão:    aguardando o kit terminar de parar' }
+        }
+        if ($e.PodePararAgora -and $acao -ne 'parar-agora') { $linhas += "Também:   botão 'Parar agora' = -Agente parar-agora (com confirmação; descarta a medição em andamento)" }
+        return $linhas -join "`r`n"
+    }
+    if ($o.Modo -eq 'multiplayer') {
+        $f = Get-MpFalta; if ($f) { $linhas += "Indisponível: $f."; return $linhas -join "`r`n" }
+        if ($o.Nome -notmatch $RegexNome) { $linhas += "Nome inválido: '$($o.Nome)' (1 a 24 letras sem acento, números, espaço, _ ou -)."; return $linhas -join "`r`n" }
+        $linhas += "Nome:     $($o.Nome)"; $linhas += "Aviso:    $TxtRedeMp"
+    }
+    if ($L.Tipo -eq 'kit') {
+        $linhas += "Abre:     powershell -NoProfile -ExecutionPolicy Bypass -File '$($L.Worker)' -Jogar$(if ($o.Modo -eq 'multiplayer') {" -Online -NomeOnline '$($o.Nome)'"})   (janela de console do kit)"
+        $linhas += 'Versão/opções: as marcadas para jogar no servidor do kit (/api/jogavel), conferidas por hash e assinatura.'
+        $linhas += "Rede:     $TxtKitServidor"
+        return $linhas -join "`r`n"
+    }
+    $c = Get-Chamada $o
+    $linhas += @("Exe:      $($c.Exe)", "Build:    $($c.Build)", "Console:  $($c.Console)", "Som:      $(if ($c.ComSom) {'ligado (-ComSom)'} else {'mudo'})")
+    $linhas += "Comando:  & $($L.Testar) -SemTeclas$(if ($c.ComSom) {' -ComSom'}) -Segundos 14400 -Nome 'jogo-usuario-launcher' -Console '$($c.Console)' -Exe '$($c.Exe)' -Extra `$z -Print @()"
+    if ($o.Modo -eq 'multiplayer') { $linhas += "Depois:   quando o victory.exe carregar a imagem do jogo: & '$($L.MpScript)' -Nome '$($o.Nome)'   (segredo lido pelo próprio script; log em $($L.MpLog))" }
+    foreach ($n in $r.Notas) { $linhas += "Ajuste:   $n" }
+    $linhas += "Variáveis ($($c.Extra.Count)):"
+    $linhas += ($c.Extra.Keys | Sort-Object | ForEach-Object { "  $_=$($c.Extra[$_])" })
+    $linhas -join "`r`n"
+}
+
+# ================================================================ trinco (layout local)
+function Get-Executor {
+    @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*launcher.ps1*-Executar*' -and $_.ProcessId -ne $PID })
+}
+# Trinco que este launcher deixou para trás (janela fechada no X): sem jogo e sem executor vivos, é nosso e pode sair.
+function Clear-TrincoVelho {
+    $t = Get-Content $L.Trinco -Raw -ErrorAction SilentlyContinue
+    if ($t -like "$Marca*" -and -not (Get-Process victory -ErrorAction SilentlyContinue) -and -not (Get-Executor)) { Remove-Item $L.Trinco -ErrorAction SilentlyContinue }
+}
+# Devolve '' se pegou o trinco (com o token dentro), senão o motivo.
+function Lock-Placa($tok) {
+    Clear-TrincoVelho
+    if (Get-Process victory -ErrorAction SilentlyContinue) { return 'O jogo (victory.exe) já está aberto — pode ser você jogando ou um teste de outra sessão. Feche-o ou espere terminar.' }
+    if (Test-Path $L.Trinco) { return "A placa está reservada por outro teste:`r`n$((Get-Content $L.Trinco -Raw -ErrorAction SilentlyContinue).Trim())`r`nEspere terminar e tente de novo." }
+    try { New-Item -ItemType File $L.Trinco -Value "$Marca desde $(Get-Date -Format 'dd/MM HH:mm') [$tok]" -ErrorAction Stop | Out-Null; return '' }
+    catch { return 'Outra sessão reservou a placa agora mesmo. Tente de novo em instantes.' }
+}
+function Test-TrincoMeu($tok) { $t = Get-Content $L.Trinco -Raw -ErrorAction SilentlyContinue; [bool]($t -and $t.StartsWith($Marca) -and $t.Contains("[$tok]")) }   # Contains: '[' é curinga no -like
+function Unlock-Placa($tok) { if (Test-TrincoMeu $tok) { Remove-Item $L.Trinco -ErrorAction SilentlyContinue } }
+
+# ================================================================ download de componente (só depois do aceite na janela)
+# Devolve '' se iniciou (o relógio da janela acompanha $script:Baixando), senão a mensagem.
+function Start-Baixar([string]$id) {
+    if ($script:Baixando) { return 'Já tem um download em andamento; espere ele terminar.' }
+    $script:PacCache = $null; $e = (Get-EstadoPacotes)[$id]
+    if ($e.Aplica) { return "Não se aplica a esta placa: $($e.Aplica)." }
+    if (-not $e.Pode) { return "Indisponível: $($e.Porque)." }
+    $log = Join-Path $env:TEMP "launcher-baixar-$id.log"; Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    if ($L.Tipo -eq 'kit') { $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"", '-Baixar', $id, '-AceitoLicenca') }
+    else {
+        $scr = if ($id -eq 'streamline') { $L.BaixarStreamline } else { $L.BaixarFidelityFX }
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scr`"", '-Destino', "`"$($e.Destino)`"")
+    }
+    try { $p = Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $env:TEMP -ArgumentList $a -RedirectStandardOutput $log -PassThru -ErrorAction Stop }
+    catch { return "Falhou ao iniciar o download: $($_.Exception.Message)" }
+    try { [void]$p.Handle } catch {}   # sem guardar o Handle o PS 5.1 perde o ExitCode
+    $script:Baixando = [pscustomobject]@{ Id = $id; Proc = $p; Log = $log; Destino = $e.Destino }
+    ''
+}
+# Chamado quando o processo do download termina. Devolve a mensagem final (ok ou o erro).
+function Complete-Baixar {
+    $b = $script:Baixando; $script:Baixando = $null; $script:PacCache = $null
+    $pac = $Pacotes[$b.Id]; $c = $b.Proc.ExitCode
+    $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    $ult = ''; try { $ult = @([IO.File]::ReadAllLines($b.Log, $oem) | Where-Object { $_.Trim() }) | Select-Object -Last 1 } catch {}
+    Remove-Item -LiteralPath $b.Log -ErrorAction SilentlyContinue
+    if ($c -eq 0) {
+        $e = (Get-EstadoPacotes)[$b.Id]
+        if ($e.Estado -eq 'ok') { return "$($pac.Nome) $($pac.Versao) instalado e conferido." }
+        return "O download terminou, mas a conferência do launcher não passou ($($e.Estado)). Tente de novo."
+    }
+    if ($L.Tipo -eq 'local') {
+        # O script já apaga a pasta bin quando algo não bate; aqui some também o zip que possa ter ficado pela metade.
+        Get-ChildItem -LiteralPath $b.Destino -Filter 'streamline-sdk-*.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        $bin = Join-Path $b.Destino 'bin'; if ((Test-Path -LiteralPath $bin) -and (Get-EstadoPacotes)[$b.Id].Estado -ne 'ok') { Remove-Item -LiteralPath $bin -Recurse -Force -ErrorAction SilentlyContinue; $script:PacCache = $null }
+    }
+    switch ($c) {
+        2 { 'O kit ainda não tem pasta de trabalho: entre na fila de testes uma vez (ou abra o iniciar.cmd) e tente de novo.' }
+        default { "Não deu certo, e nada ficou instalado.`r`n$(if ($ult) {$ult} else {"(código $c)"})" }
+    }
+}
+
+# ================================================================ ações
+# Devolve '' se iniciou, senão a mensagem para a pessoa.
+function Start-Acao($o) {
+    if ($o.Modo -eq 'ajudar') {
+        $e = Get-EstadoAjuda
+        if (-not $e.Disponivel) { return "Indisponível: $($e.Porque)." }
+        if ($o.PararAgora) { if (-not $e.PodePararAgora) { return 'Não há medição para parar agora.' }; $acao = 'parar-agora' }
+        elseif ($o.Participar -eq 'convite') { Start-Process -FilePath $L.CmdIniciar -WorkingDirectory $L.Raiz | Out-Null; return '' }
+        elseif ($o.Participar -eq 'aberto') {
+            # Kit 18: inscreve este PC sem convite e liga o agente. Roda oculto; o relógio da janela lê o código de saída.
+            if (-not $L.TemAbrir) { return 'Este kit não tem a entrada sem convite. Use um convite (iniciar.cmd).' }
+            $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"", '-Agente', 'abrir')
+            if ($o.Jogo) {
+                if (-not (Test-Path -LiteralPath (Join-Path $o.Jogo $JogoExe))) { return "Essa pasta não tem o ${JogoExe}:`r`n$($o.Jogo)`r`nEscolha a pasta onde o jogo está instalado." }
+                $pj = $o.Jogo; if ($pj.EndsWith('\')) { $pj += '.' }   # "C:\" antes da aspas escaparia a aspas
+                $a += @('-Jogo', "`"$pj`"")
+            }
+            $script:ProcAbrir = Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $L.Raiz -ArgumentList $a -PassThru
+            try { [void]$script:ProcAbrir.Handle } catch {}   # sem guardar o Handle o PS 5.1 perde o ExitCode
+            return ''
+        }
+        else {
+            if ($e.Acao -eq 'entrar' -and -not $e.Configurado) { Start-Process -FilePath $L.CmdIniciar -WorkingDirectory $L.Raiz | Out-Null; return '' }   # primeira configuração no console
+            $acao = switch ($e.Acao) { 'entrar' { 'ligar' } 'continuar' { 'ligar' } 'sair' { 'desligar' } default { '' } }
+            if (-not $acao) { return 'O kit está terminando de parar; espere alguns segundos.' }
+        }
+        Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $L.Raiz -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"", '-Agente', $acao) | Out-Null
+        return ''
+    }
+    if ($o.Modo -eq 'multiplayer') {
+        $f = Get-MpFalta; if ($f) { return "Multiplayer indisponível: $f." }
+        if ($o.Nome -notmatch $RegexNome) { return 'Escolha um nome de 1 a 24 caracteres: letras sem acento, números, espaço, _ ou -.' }
+    }
+    if ($L.Tipo -eq 'kit') {
+        # O worker confere se o jogo já está aberto e espera a medição em curso; a janela de console dele mostra o progresso.
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"", '-Jogar')
+        if ($o.Modo -eq 'multiplayer') { $a += @('-Online', '-NomeOnline', "`"$($o.Nome)`"") }
+        Start-Process powershell.exe -WorkingDirectory $L.Raiz -ArgumentList $a | Out-Null
+        return ''
+    }
+    $c = Get-Chamada $o
+    if (-not (Test-Path $c.Exe)) { return "Não achei o jogo em:`r`n$($c.Exe)" }
+    $tok = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $m = Lock-Placa $tok; if ($m) { return $m }
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Executar', '-Token', $tok)
+    foreach ($k in $Padrao.Keys) { if ($k -ne 'Nome') { $a += @("-$k", $o[$k]) } }
+    if ($o.Modo -eq 'multiplayer') { $a += @('-Nome', "`"$($o.Nome)`"") }
+    try { Start-Process powershell.exe -ArgumentList $a -WindowStyle Minimized -ErrorAction Stop | Out-Null }
+    catch { Unlock-Placa $tok; return "Falhou ao abrir: $($_.Exception.Message)" }
+    ''
+}
+
+# ================================================================ linha de comando
+$entrada = Read-Prefs
+foreach ($k in $Padrao.Keys) { if ($PSBoundParameters.ContainsKey($k)) { $entrada[$k] = [string]$PSBoundParameters[$k] } }
+
+if ($Simular) {
+    $r = Resolve-Opcoes $entrada
+    "Placa:    $($script:Placa.Nome) (RTX: $($script:Placa.Rtx), RTX 40/50: $($script:Placa.Rtx4050), HAGS: $(if ($script:Placa.Hags) {$script:Placa.Hags} else {'não informado'}))"
+    Format-Simulacao $r
+    return
+}
+
+if ($Preparar) {
+    # "Preparar o jogo" no console (o mesmo da janela). Sai 0 = preparado; 1 = falhou; 2 = placa ocupada; 3 = indisponível.
+    if ($L.Tipo -ne 'local') { 'No kit, quem prepara é o próprio kit.'; exit 3 }
+    $r = Resolve-Opcoes $entrada; $c = Get-Chamada $r.Opcoes; $e = Get-Preparo $c.Exe $c.Build
+    "Preparar $($e.Nome) ($($e.Exe)), cache $($L.CacheDir)"
+    if (-not $e.Pode) { "Indisponível: $($e.Porque)."; exit 3 }
+    $tok = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $m = Lock-Placa $tok; if ($m) { $m; exit 2 }
+    $j = $null; $res = @{}; $cod = 0
+    try {
+        foreach ($et in Get-PlanoPreparo $e) {
+            $j = Start-Etapa $e $et
+            while (-not $j.Proc.HasExited) { Start-Sleep -Seconds 2; $p = Read-Etapa $j $e; Write-Host -NoNewline ("`r{0}: {1} de {2}, {3} s {4}          " -f $et, $p.Feitos, $p.Total, $p.Seg, (Format-Eta $p)) }
+            Start-Sleep -Milliseconds 300; $p = Read-Etapa $j $e; ''
+            if (-not (Test-EtapaOk $p)) { "$et falhou (código $($p.Codigo)): $($p.Ultima)"; $cod = 1; break }
+            "${et}: $($p.Resumo)"; $res[$et] = $p
+        }
+        if ($cod -eq 0) {
+            if ($LimiteWarm -gt 0) { 'Teste com -LimiteWarm: não marquei como preparado.' }
+            else { Add-Preparado $e $res; "Preparado: $($e.Nome) (exe $($e.Sha.Substring(0, 16))…)" }
+        }
+    } finally { Stop-Etapa $j; Unlock-Placa $tok }
+    exit $cod
+}
+
+if ($InjetarMp) {
+    # Multiplayer local: espera o jogo DESTE launcher carregar a imagem (mesma regra do kit) e chama o script do multiplayer.
+    function Write-Mp($t) { Add-Content -LiteralPath $L.MpLog -Value "$(Get-Date -Format 'dd/MM HH:mm:ss') $t" -Encoding UTF8 }
+    Write-Mp "esperando o jogo carregar para entrar como '$Nome'"
+    $ate = (Get-Date).AddMinutes(10)
+    while ((Get-Date) -lt $ate -and (Test-TrincoMeu $Token)) {
+        $q = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1
+        $ok = $false; if ($q) { try { $ok = [bool](@($q.Modules) | Where-Object { $_.ModuleName -like 'victory-image*' }) } catch {} }
+        if ($ok) {
+            try { & $L.MpScript -Nome $Nome *>&1 | ForEach-Object { Write-Mp $_ } } catch { Write-Mp "falhou: $($_.Exception.Message)" }
+            return
+        }
+        Start-Sleep -Seconds 2
+    }
+    Write-Mp 'o jogo não carregou em 10 minutos (ou fechou); multiplayer não entrou nesta sessão.'
+    return
+}
+
+if ($Executar) {
+    $Host.UI.RawUI.WindowTitle = 'GTA VI (victory) — deixe esta janela aberta enquanto joga'
+    $r = Resolve-Opcoes $entrada; $c = Get-Chamada $r.Opcoes
+    if (-not $Token) { $Token = [guid]::NewGuid().ToString('N').Substring(0, 8); $m = Lock-Placa $Token; if ($m) { $m; Read-Host 'Enter para fechar'; return } }
+    $inicio = Get-Date
+    try {
+        if (Get-Process victory -ErrorAction SilentlyContinue) { 'Outro victory.exe abriu agora: não abro por cima.'; Read-Host 'Enter para fechar'; return }
+        Format-Simulacao $r
+        ''
+        if ($r.Opcoes.Modo -eq 'multiplayer') {
+            Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-InjetarMp', '-Token', $Token, '-Nome', "`"$($r.Opcoes.Nome)`"") | Out-Null
+            "Multiplayer: entra sozinho quando o jogo carregar (registro em $($L.MpLog))."
+        }
+        $p = @{ SemTeclas = $true; ComSom = $c.ComSom; Segundos = 14400; Nome = 'jogo-usuario-launcher'; Console = $c.Console; Exe = $c.Exe; Extra = $c.Extra; Print = @() }
+        & $L.Testar @p
+    } finally { Unlock-Placa $Token }
+    if (((Get-Date) - $inicio).TotalSeconds -lt 90) { ''; 'O jogo fechou rápido demais — veja as mensagens acima.'; Read-Host 'Enter para fechar' }
+    return
+}
+
+# ================================================================ janela
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$cinza = [System.Drawing.Color]::FromArgb(110, 110, 110)
+$f = New-Object System.Windows.Forms.Form
+$f.Text = 'GTA VI — victory'; $f.Font = New-Object System.Drawing.Font('Segoe UI', 10); $f.AutoScaleMode = 'Dpi'
+$f.ClientSize = New-Object System.Drawing.Size(600, 800); $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false; $f.StartPosition = 'CenterScreen'
+
+function New-Ctl($tipo, $pai, $x, $y, $w, $h, $texto) {
+    $c = New-Object "System.Windows.Forms.$tipo"; $c.Location = New-Object System.Drawing.Point($x, $y)
+    $c.Size = New-Object System.Drawing.Size($w, $h); if ($null -ne $texto) { $c.Text = $texto }; $pai.Controls.Add($c); $c
+}
+function New-Dica($pai, $x, $y, $w, $h = 20) { $d = New-Ctl Label $pai $x $y $w $h ''; $d.ForeColor = $cinza; $d.Font = New-Object System.Drawing.Font('Segoe UI', 8.5); $d }
+
+$tit = New-Ctl Label $f 16 8 560 34 'GTA VI — victory'; $tit.Font = New-Object System.Drawing.Font('Segoe UI', 16, [System.Drawing.FontStyle]::Bold)
+$lPlaca = New-Ctl Label $f 16 44 570 40 ''; $lPlaca.ForeColor = $cinza
+$s0 = Get-Suporte
+$lPlaca.Text = if ($L.Tipo -eq 'kit') { "Placa de vídeo: $($script:Placa.Nome)`r`nKit de testes do projeto$(if ($L.Versao) {", versão $($L.Versao)"})" }
+               else { "Placa de vídeo: $($script:Placa.Nome)`r`nDLSS: $(if ($s0.Dlss) {'disponível'} else {'não — ' + $s0.DlssPorque})  ·  Geração de quadros: $(if ($s0.Fg) {$s0.FgTipo} else {'não — ' + $s0.FgPorque})" }
+
+$tabs = New-Ctl TabControl $f 10 88 580 536 $null
+$tJ = New-Object System.Windows.Forms.TabPage 'Jogar'; $tA = New-Object System.Windows.Forms.TabPage 'Entrar na fila de testes'; $tM = New-Object System.Windows.Forms.TabPage 'Multiplayer'
+$tCo = New-Object System.Windows.Forms.TabPage 'Componentes opcionais'
+$tabs.TabPages.AddRange(@($tJ, $tA, $tM, $tCo)); foreach ($t in $tJ, $tA, $tM, $tCo) { $t.UseVisualStyleBackColor = $true }
+# Dica que vira link para a aba Componentes opcionais quando o texto fala dela.
+function New-DicaLink($pai, $x, $y, $w, $h = 20) {
+    $d = New-Ctl LinkLabel $pai $x $y $w $h ''; $d.ForeColor = $cinza; $d.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+    $d.Add_LinkClicked({ $tabs.SelectedTab = $tCo }); $d
+}
+function Set-DicaLink($d, [string]$t) {
+    $d.Text = $t; $i = $t.IndexOf('Componentes opcionais')
+    if ($i -ge 0) { $d.LinkArea = New-Object System.Windows.Forms.LinkArea($i, 21) } else { $d.LinkArea = New-Object System.Windows.Forms.LinkArea(0, 0) }
+}
+
+# ---- aba Jogar (opções; valem também para o multiplayer no PC local)
+$painel = New-Object System.Windows.Forms.Panel; $painel.Location = New-Object System.Drawing.Point(0, 0); $painel.Size = New-Object System.Drawing.Size(572, 504); $tJ.Controls.Add($painel)
+$dKit = New-Dica $painel 8 4 556 34
+# Linha do "Preparar o jogo" (só PC local): estado da marca por hash do exe + link que abre a janela de preparo.
+$dPrep = New-Ctl LinkLabel $painel 8 2 556 34 ''; $dPrep.Font = New-Object System.Drawing.Font('Segoe UI', 8.5); $dPrep.Visible = $L.Tipo -eq 'local'
+$dPrep.Add_LinkClicked({ Show-Preparar })
+$dKit.Visible = $L.Tipo -eq 'kit'; $dPrep.BringToFront()
+$gC = New-Ctl GroupBox $painel 4 36 562 102 'Console e controles'
+$rS = New-Ctl RadioButton $gC 12 22 250 24 'Xbox Series S — mais leve'
+$rX = New-Ctl RadioButton $gC 280 22 270 24 'Xbox Series X — mais pesado'
+$cMnk = New-Ctl CheckBox $gC 12 48 540 24 'Mouse e teclado'
+$dPerfil = New-Dica $gC 12 76 540
+$gI = New-Ctl GroupBox $painel 4 142 562 144 'Imagem'
+$rPr = New-Ctl RadioButton $gI 12 22 270 24 'Escala própria 2/3 (recomendado)'
+$rCh = New-Ctl RadioButton $gI 12 48 270 24 'Resolução cheia (mais nítido)'
+$rQ  = New-Ctl RadioButton $gI 290 22 262 24 'DLSS Qualidade (NVIDIA)'
+$rB  = New-Ctl RadioButton $gI 290 48 262 24 'DLSS Equilibrado'
+$rD  = New-Ctl RadioButton $gI 290 74 262 24 'DLSS Desempenho (mais fps)'
+$dDlss = New-DicaLink $gI 12 98 540
+$cRT = New-Ctl CheckBox $gI 12 116 540 24 'Ray tracing — reflexos e luz mais realistas (bem mais pesado)'
+$gF = New-Ctl GroupBox $painel 4 290 562 100 'Geração de quadros'
+$cFG = New-Ctl CheckBox $gF 12 22 540 24 'Gerar quadros 2x — imagem mais fluida (o controle segue no fps real)'
+$cFD = New-Ctl CheckBox $gF 32 48 520 24 'Mostrar no título da janela o fps real × o fps gerado'
+$dFG = New-DicaLink $gF 32 70 520 28
+$gV = New-Ctl GroupBox $painel 4 394 562 108 'Versão do jogo e outros'
+$rJ  = New-Ctl RadioButton $gV 12 22 540 24 $(if ($L.ExeUnico) { "Versão única ($($L.NomeUnico)) — todas as opções no mesmo jogo" } else { "Jogável ($($L.NomeJogavel)) — a mais testada" })
+$rDl = New-Ctl RadioButton $gV 12 48 540 24 $(if ($L.Tipo -eq 'kit') { 'Com DLSS — experimental' } elseif ($L.ExeUnico) { 'Com DLSS: não precisa, a versão única já tem' } else { "Com DLSS ($(if ($script:Dlss) {$script:Dlss.Nome} else {'não encontrada'})) — experimental; escolher DLSS troca sozinho" })
+$cCh = New-Ctl CheckBox $gV 12 76 270 24 'Chão alternativo (experimental)'
+$cCh.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
+$cSom = New-Ctl CheckBox $gV 290 76 260 24 'Som ligado'
+
+# ---- aba Ajudar
+$lAjApo = New-Ctl Label $tA 10 10 552 24 $TxtFilaApoio; $lAjApo.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+$lAjTxt = New-Ctl Label $tA 10 38 552 80 $TxtAjuda
+$lAjEnv = New-Ctl Label $tA 10 122 552 100 $TxtAjudaEnvio; $lAjEnv.ForeColor = $cinza
+$bPa = New-Ctl Button $tA 10 440 260 34 'Parar agora (descarta a medição)'; $bPa.Visible = $false
+$lAjKit = New-Ctl Label $tA 10 222 552 44 $TxtKitServidor; $lAjKit.ForeColor = $cinza
+$lAjEst = New-Ctl Label $tA 10 274 552 120 ''; $lAjEst.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+
+# ---- aba Multiplayer
+New-Ctl Label $tM 10 14 140 24 'Seu nome no jogo:' | Out-Null
+$tNome = New-Ctl TextBox $tM 150 11 250 26 ''; $tNome.MaxLength = 24
+$dNome = New-Dica $tM 150 40 400
+$lMpAv = New-Ctl Label $tM 10 68 552 96 $TxtRedeMp; $lMpAv.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
+$lMpEx = New-Ctl Label $tM 10 170 552 64 'Experimental: o outro jogador aparece para você como o NPC mais próximo, deslizando até a posição recebida, sem animação própria. Os dois precisam estar jogando ao mesmo tempo.'
+$lMpOp = New-Ctl Label $tM 10 240 552 60 ''; $lMpOp.ForeColor = $cinza
+
+# ---- aba Componentes opcionais
+New-Ctl Label $tCo 10 8 552 78 'Peças dos fabricantes de placa de vídeo que o jogo usa para DLSS e geração de quadros. Elas não vêm com o projeto: cada PC baixa a sua cópia direto da conta oficial do fabricante, só quando você clica em Baixar e aceita a licença dele. A versão é fixa; o arquivo e a assinatura digital são conferidos e, se algo não bater, nada fica instalado.' | Out-Null
+$CoUi = @{}
+$yCo = 90
+foreach ($pac in $Pacotes.Values) {
+    $g = New-Ctl GroupBox $tCo 4 $yCo 562 168 "$($pac.Nome) — $($pac.Fabricante)"
+    $ls = New-Ctl Label $g 12 24 538 40 $pac.Serve
+    $li = New-Ctl Label $g 12 66 538 22 "Versão $($pac.Versao) · $($pac.Tamanho)"; $li.ForeColor = $cinza
+    $le = New-Ctl Label $g 12 92 380 66 ''; $le.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $bb = New-Ctl Button $g 404 112 146 40 'Baixar...'; $bb.Tag = $pac.Id
+    $bb.Add_Click({ param($s, $ev) Invoke-BotaoBaixar $s.Tag })
+    $CoUi[$pac.Id] = @{ Estado = $le; Botao = $bb }
+    $yCo += 176
+}
+$lCoSt = New-Ctl Label $tCo 10 444 552 48 ''; $lCoSt.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
+
+# Tela de consentimento por pacote. Devolve $true só com "Li e aceito" marcado e Baixar clicado.
+function Show-Licenca($pac, $e) {
+    $d = New-Object System.Windows.Forms.Form; $d.Text = "Baixar $($pac.Nome)"; $d.Font = $f.Font; $d.AutoScaleMode = 'Dpi'
+    $d.ClientSize = New-Object System.Drawing.Size(580, 430); $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.StartPosition = 'CenterParent'
+    $t = New-Ctl Label $d 16 12 548 30 "Baixar componente da $($pac.Fabricante)"; $t.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+    $txt = "Fabricante: $($pac.Fabricante)`r`nO que será baixado: $($pac.Nome), versão $($pac.Versao)`r`nTamanho: $($pac.Tamanho)`r`nDe onde: $($pac.Origem)`r`nPara onde: $($e.Destino)`r`n`r`n" +
+           "Este componente é da $($pac.Fabricante) e vem com a licença dela. Quem aceita a licença é você, para o seu PC; o projeto não a aceita por você nem redistribui estes arquivos."
+    New-Ctl Label $d 16 48 548 200 $txt | Out-Null
+    $ll = New-Ctl LinkLabel $d 16 254 548 24 "Ler a licença: $($pac.Licenca)"
+    $ll.LinkArea = New-Object System.Windows.Forms.LinkArea(15, $pac.Licenca.Length)
+    $ll.Add_LinkClicked({ try { Start-Process $pac.LicencaUrl } catch {} }.GetNewClosure())
+    $lu = New-Ctl Label $d 16 278 548 36 $pac.LicencaUrl; $lu.ForeColor = $cinza; $lu.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+    $ck = New-Ctl CheckBox $d 16 318 548 40 "Li e aceito a $($pac.Licenca)"
+    $bOk = New-Ctl Button $d 16 372 200 44 'Baixar'; $bOk.Enabled = $false
+    $bNo = New-Ctl Button $d 228 372 150 44 'Cancelar'
+    $ck.Add_CheckedChanged({ $bOk.Enabled = $ck.Checked }.GetNewClosure())
+    $bOk.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }.GetNewClosure()); $bNo.Add_Click({ $d.Close() }.GetNewClosure())
+    $d.CancelButton = $bNo
+    ($d.ShowDialog($f) -eq 'OK') -and $ck.Checked
+}
+function Invoke-BotaoBaixar([string]$id) {
+    $script:PacCache = $null; $e = (Get-EstadoPacotes)[$id]; $pac = $Pacotes[$id]
+    if ($e.Aplica -or -not $e.Pode -or $script:Baixando) { Update-Janela $null; return }
+    if (-not (Show-Licenca $pac $e)) { $lCoSt.Text = 'Nada foi baixado (licença não aceita).'; return }
+    $m = Start-Baixar $id
+    $lCoSt.Text = if ($m) { $m } else { "Baixando $($pac.Nome) de $($pac.Origem.Split(',')[0])..." }
+    Update-Janela $null
+}
+
+$lRes = New-Ctl Label $f 16 630 570 84 ''; $lRes.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
+$bJ = New-Ctl Button $f 16 718 400 52 'JOGAR'; $bJ.Font = New-Object System.Drawing.Font('Segoe UI', 15, [System.Drawing.FontStyle]::Bold)
+$bJ.BackColor = [System.Drawing.Color]::FromArgb(30, 140, 60); $bJ.ForeColor = [System.Drawing.Color]::White; $bJ.FlatStyle = 'Flat'
+$bS = New-Ctl Button $f 428 718 156 52 'Só mostrar o comando'
+$lSt = New-Ctl Label $f 16 774 570 22 ''; $lSt.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
+
+$tt = New-Object System.Windows.Forms.ToolTip; $tt.AutoPopDelay = 15000
+$tt.SetToolTip($rPr, 'O upscaler do próprio jogo desenha a 2/3 da resolução e amplia. É o padrão da jogável.')
+$tt.SetToolTip($rCh, 'Sem redução de escala: imagem mais nítida, fps menor.')
+$tt.SetToolTip($rQ, 'DLSS da NVIDIA desenhando a 2/3 da resolução. Usa a versão com DLSS (experimental).')
+$tt.SetToolTip($rB, 'DLSS desenhando a ~58% da resolução.')
+$tt.SetToolTip($rD, 'DLSS desenhando a 1/2 da resolução: mais fps, imagem mais mole.')
+$tt.SetToolTip($cRT, 'Liga os shaders de ray tracing que a receita normal corta. Muito mais pesado.')
+$tt.SetToolTip($cFG, 'Cria um quadro extra entre cada dois: dobra o fps mostrado. RTX 40/50: o da NVIDIA; outras RTX: o FSR 3 da AMD.')
+$tt.SetToolTip($cCh, 'EXPERIMENTAL, só neste PC (nunca no kit): VICTORY_REMAP_SYNC=0, para o chão que some ao andar muito. Risco medido: pode perder a placa de vídeo na entrada do mundo (34 de 115 vezes sem o sync, em outro fork) e faz decalques piscarem. Deixe desligado. A correção definitiva (VICTORY_REMAP_SYNC_MS) vira padrão quando entrar na build única.')
+$tt.SetToolTip($cMnk, 'Joga com mouse e teclado em vez de controle (teclas no arquivo de teclas deste PC). Com isto ligado o cursor fica preso na janela do jogo; Alt-Tab solta.')
+$tt.SetToolTip($cSom, 'Desligado: o jogo abre mudo (só ele, no mixer do Windows).')
+
+$script:ocupado = $false
+function Get-ModoAba { switch ($tabs.SelectedIndex) { 1 { 'ajudar' } 2 { 'multiplayer' } 3 { 'componentes' } default { 'jogar' } } }
+function Get-DaJanela {
+    $o = [ordered]@{}
+    $o.Modo = Get-ModoAba
+    $o.Console = if ($rX.Checked) { 'X' } else { 'S' }
+    $o.RT = if ($cRT.Checked) { '1' } else { '0' }
+    $o.Upscaling = if ($rCh.Checked) { 'cheia' } elseif ($rQ.Checked) { 'quality' } elseif ($rB.Checked) { 'balanced' } elseif ($rD.Checked) { 'performance' } else { 'propria' }
+    $o.FG = if ($cFG.Checked) { '1' } else { '0' }
+    $o.FGDebug = if ($cFD.Checked) { '1' } else { '0' }
+    $o.Som = if ($cSom.Checked) { '1' } else { '0' }
+    $o.Build = if ($rDl.Checked) { 'dlss' } else { 'jogavel' }
+    $o.Chao = if ($cCh.Checked) { '1' } else { '0' }
+    $o.Mnk = if ($cMnk.Checked) { '1' } else { '0' }
+    $o.Nome = $tNome.Text.Trim()
+    $o
+}
+function Set-NaJanela($o) {
+    $rS.Checked = $o.Console -ne 'X'; $rX.Checked = $o.Console -eq 'X'; $cRT.Checked = $o.RT -eq '1'
+    $rPr.Checked = $o.Upscaling -eq 'propria'; $rCh.Checked = $o.Upscaling -eq 'cheia'
+    $rQ.Checked = $o.Upscaling -eq 'quality'; $rB.Checked = $o.Upscaling -eq 'balanced'; $rD.Checked = $o.Upscaling -eq 'performance'
+    $cFG.Checked = $o.FG -eq '1'; $cFD.Checked = $o.FGDebug -eq '1'; $cSom.Checked = $o.Som -eq '1'
+    $rJ.Checked = $o.Build -ne 'dlss'; $rDl.Checked = $o.Build -eq 'dlss'; $cCh.Checked = $o.Chao -eq '1'
+    $cMnk.Checked = $o.Mnk -eq '1'
+}
+function Update-Janela($quem) {
+    if ($script:ocupado) { return }; $script:ocupado = $true
+    try {
+        $s = Get-Suporte
+        if ($quem -eq $rJ -and $rJ.Checked -and ($rQ.Checked -or $rB.Checked -or $rD.Checked)) { $rPr.Checked = $true }   # z32 não tem DLSS
+        $r = Resolve-Opcoes (Get-DaJanela)
+        Set-NaJanela $r.Opcoes
+        $kit = $L.Tipo -eq 'kit'
+        foreach ($g in $gC, $gI, $gF, $gV) { $g.Visible = -not $kit }   # no kit a build e as variáveis vêm do servidor
+        $dKit.Text = if ($kit) { "Versão para jogar: definida por quem organiza os testes. O kit baixa, confere (hash e assinatura) e abre com as configurações certas para este PC.`r`n`r`n$TxtKitServidor" } else { '' }
+        if ($kit) { $dKit.Size = New-Object System.Drawing.Size(556, 200); $dKit.Font = $f.Font; $dKit.ForeColor = [System.Drawing.Color]::FromArgb(40, 40, 40) }
+        foreach ($c in $rQ, $rB, $rD) { $c.Enabled = $s.Dlss }
+        Set-DicaLink $dDlss $(if ($s.Dlss -or $kit) { '' } else { "DLSS indisponível: $($s.DlssPorque)." })
+        $rDl.Enabled = [bool]$script:Dlss -and -not $L.ExeUnico
+        $mf = Get-MnkFalta
+        $cMnk.Enabled = -not $mf
+        $cMnk.Text = if ($mf) { "Mouse e teclado — $mf" } else { 'Mouse e teclado (o cursor fica preso no jogo; Alt-Tab solta)' }
+        $ehDlss = $r.Opcoes.Upscaling -in 'quality','balanced','performance'
+        $cFG.Enabled = $s.Fg -and $ehDlss
+        $cFD.Enabled = $cFG.Enabled -and $cFG.Checked
+        Set-DicaLink $dFG $(if ($kit) { '' } elseif (-not $s.Fg) { "Indisponível: $($s.FgPorque)." } elseif (-not $ehDlss) { 'Escolha um modo DLSS para liberar.' } else { "Nesta placa: $($s.FgTipo)" })
+        $cCh.Enabled = $r.Opcoes.Build -eq 'dlss' -or [bool]$L.ExeUnico
+        if ($L.Tipo -eq 'local') {
+            # preparo do exe que vai rodar com estas opções (marca por hash) + perfil sugerido
+            $cc = Get-Chamada $r.Opcoes; $pe = Get-Preparo $cc.Exe $cc.Build
+            $tp = Get-TextoPreparo $pe; $lk = if (-not $pe.Pode) { '' } elseif ($pe.Feito) { 'Preparar de novo' } else { 'Preparar o jogo...' }
+            $dPrep.Text = if ($lk) { "$tp  $lk" } else { $tp }
+            $dPrep.LinkArea = if ($lk) { New-Object System.Windows.Forms.LinkArea(($tp.Length + 2), $lk.Length) } else { New-Object System.Windows.Forms.LinkArea(0, 0) }
+            $dPrep.ForeColor = if ($pe.Feito) { [System.Drawing.Color]::FromArgb(30, 120, 50) } else { [System.Drawing.Color]::FromArgb(170, 60, 0) }
+            $dPerfil.Text = Get-TextoPerfil
+        }
+        # multiplayer
+        $mpFalta = Get-MpFalta
+        $tNome.Enabled = -not $mpFalta
+        $dNome.Text = if ($mpFalta) { "Indisponível: $mpFalta." } elseif ($r.Opcoes.Nome -notmatch $RegexNome) { 'Letras sem acento, números, espaço, _ ou - (até 24).' } else { 'É o nome que os outros jogadores veem.' }
+        $lMpOp.Text = if ($kit) { $TxtKitServidor } else { 'Usa a versão e as opções escolhidas na aba Jogar.' }
+        # ajudar
+        $e = Get-EstadoAjuda
+        $lAjEst.Text = if (-not $e.Disponivel) { "Indisponível neste PC: $($e.Porque)." } else { "Agora: $($e.Texto)" }
+        $bPa.Visible = $e.Disponivel -and $e.PodePararAgora
+        # componentes (a conferência custa ~1 s: só quando a aba está aberta ou já há estado guardado)
+        if ($r.Opcoes.Modo -eq 'componentes' -or $script:PacCache) {
+            $ps = Get-EstadoPacotes
+            foreach ($pac in $Pacotes.Values) {
+                $pe = $ps[$pac.Id]; $u = $CoUi[$pac.Id]
+                $u.Estado.Text = Get-TextoPacote $pac $pe
+                $u.Estado.ForeColor = if ($pe.Estado -eq 'ok' -and -not $pe.Aplica) { [System.Drawing.Color]::FromArgb(30, 120, 50) } elseif ($pe.Aplica) { $cinza } else { [System.Drawing.Color]::FromArgb(170, 60, 0) }
+                $u.Botao.Text = if ($script:Baixando -and $script:Baixando.Id -eq $pac.Id) { 'Baixando...' } elseif ($pe.Estado -eq 'ok') { 'Instalado' } elseif ($pe.Estado -eq 'invalido') { 'Baixar de novo...' } else { 'Baixar...' }
+                $u.Botao.Enabled = (-not $script:Baixando) -and (-not $pe.Aplica) -and $pe.Pode -and $pe.Estado -ne 'ok'
+            }
+        }
+        # botão e resumo
+        switch ($r.Opcoes.Modo) {
+            'ajudar'      { $bJ.Text = if (-not $e.Disponivel) { 'INDISPONÍVEL' } else { switch ($e.Acao) { 'entrar' { 'ENTRAR NA FILA' } 'sair' { 'SAIR DA FILA' } 'continuar' { 'CONTINUAR NA FILA' } default { 'PARANDO...' } } }
+                            $bJ.Enabled = $e.Disponivel -and [bool]$e.Acao }
+            'multiplayer' { $bJ.Text = 'ENTRAR NO MULTIPLAYER'; $bJ.Enabled = (-not $mpFalta) -and ($r.Opcoes.Nome -match $RegexNome) }
+            'componentes' { $bJ.Text = 'VOLTAR PARA JOGAR'; $bJ.Enabled = $true }
+            default       { $bJ.Text = 'JOGAR'; $bJ.Enabled = $true }
+        }
+        $bJ.BackColor = if ($bJ.Enabled) { [System.Drawing.Color]::FromArgb(30, 140, 60) } else { [System.Drawing.Color]::FromArgb(150, 150, 150) }
+        $lRes.Text = Get-Resumo $r
+    } finally { $script:ocupado = $false }
+}
+
+Set-NaJanela $entrada; $tNome.Text = $entrada.Nome
+$tabs.SelectedIndex = switch ($entrada.Modo) { 'ajudar' { 1 } 'multiplayer' { 2 } 'componentes' { 3 } default { 0 } }
+foreach ($c in $rS, $rX, $rPr, $rCh, $rQ, $rB, $rD, $rJ, $rDl) { $c.Add_CheckedChanged({ param($s, $e) if ($s.Checked) { Update-Janela $s } }) }
+foreach ($c in $cRT, $cFG, $cFD, $cCh, $cSom, $cMnk) { $c.Add_CheckedChanged({ param($s, $e) Update-Janela $s }) }
+$tNome.Add_TextChanged({ Update-Janela $tNome })
+$tabs.Add_SelectedIndexChanged({ $lSt.Text = ''; if ((Get-ModoAba) -eq 'componentes' -and -not $script:Baixando) { $script:PacCache = $null }; Update-Janela $tabs })
+$relogio = New-Object System.Windows.Forms.Timer; $relogio.Interval = 4000
+$script:ProcAbrir = $null; $script:Baixando = $null; $script:PacCache = $null
+$relogio.Add_Tick({
+    if ($script:Baixando -and $script:Baixando.Proc.HasExited) {   # fim do download de um componente
+        $m = Complete-Baixar; $lCoSt.Text = $m; Update-Janela $null
+        $ok = $m -like '*instalado e conferido*'
+        [void][System.Windows.Forms.MessageBox]::Show($m, 'GTA VI — componentes opcionais', 'OK', $(if ($ok) {'Information'} else {'Warning'}))
+        return
+    }
+    if ($script:ProcAbrir -and $script:ProcAbrir.HasExited) {   # resultado da inscrição sem convite
+        $c = $script:ProcAbrir.ExitCode; $script:ProcAbrir = $null; $script:EstadoCache = $null
+        $lSt.Text = Get-TextoAbrir $c; Update-Janela $null
+        if ($c -ne 0) { [void][System.Windows.Forms.MessageBox]::Show((Get-TextoAbrir $c), 'GTA VI — fila de testes', 'OK', $(if ($c -eq 5) {'Information'} else {'Warning'})) }
+        return
+    }
+    if ((Get-ModoAba) -eq 'ajudar' -and $L.Tipo -eq 'kit') { Update-Janela $null }
+}); $relogio.Start()
+Update-Janela $null
+
+$bS.Add_Click({
+    $r = Resolve-Opcoes (Get-DaJanela)
+    $v = New-Object System.Windows.Forms.Form; $v.Text = 'O que vai ser feito'; $v.ClientSize = New-Object System.Drawing.Size(860, 560); $v.StartPosition = 'CenterParent'
+    $tb = New-Object System.Windows.Forms.TextBox; $tb.Multiline = $true; $tb.ReadOnly = $true; $tb.ScrollBars = 'Both'; $tb.WordWrap = $false
+    $tb.Dock = 'Fill'; $tb.Font = New-Object System.Drawing.Font('Consolas', 9.5); $tb.Text = Format-Simulacao $r; $v.Controls.Add($tb)
+    $v.Add_Shown({ $tb.SelectionStart = 0; $tb.SelectionLength = 0 })
+    [void]$v.ShowDialog($f)
+})
+
+# ---- janela "Preparar o jogo" (PC local). Etapas em fila; pausar solta a placa; continuar retoma pelo cache.
+function Start-PrepEtapa {
+    $p = $script:Prep; $u = $script:PrepUi
+    if (-not $p.Tok) { $tok = [guid]::NewGuid().ToString('N').Substring(0, 8); $m = Lock-Placa $tok; if ($m) { $u.St.Text = $m; return }; $p.Tok = $tok }
+    try { $p.Job = Start-Etapa $p.E $p.Plano[$p.Idx] } catch { Unlock-Placa $p.Tok; $p.Tok = ''; $u.St.Text = "Não consegui abrir o preparo: $($_.Exception.Message)"; return }
+    $u.Ini.Enabled = $false; $u.Pau.Enabled = $true; $u.St.Text = 'Começando...'
+}
+function Suspend-Prep {
+    $p = $script:Prep; $u = $script:PrepUi
+    Stop-Etapa $p.Job; $p.Job = $null; if ($p.Tok) { Unlock-Placa $p.Tok; $p.Tok = '' }
+    $u.Ini.Text = 'Continuar'; $u.Ini.Enabled = $true; $u.Pau.Enabled = $false
+    $u.St.Text = 'Pausado. O que já foi feito fica no cache; Continuar retoma de onde parou.'
+}
+function Update-Prep {
+    $p = $script:Prep; $u = $script:PrepUi; if (-not $p -or -not $p.Job) { return }
+    $r = Read-Etapa $p.Job $p.E
+    $sh = $r.Etapa -eq 'shaders'; $pb = if ($sh) { $u.Pb1 } else { $u.Pb2 }; $lb = if ($sh) { $u.L1 } else { $u.L2 }
+    $nomeEt = if ($sh) { 'Traduzindo shaders' } else { 'Aquecendo pipelines' }
+    if ($r.Total -gt 0) { $pb.Maximum = $r.Total; $pb.Value = [Math]::Min($r.Feitos, $r.Total) }
+    $u.St.Text = "${nomeEt}: $($r.Feitos) de $(if ($sh -and -not $r.Resumo) {'~'})$($r.Total) · $($r.Seg) s · $(Format-Eta $r)"
+    if (-not $r.Fim) { return }
+    Start-Sleep -Milliseconds 300; $r = Read-Etapa $p.Job $p.E; $p.Job = $null
+    if (-not (Test-EtapaOk $r)) {
+        if ($p.Tok) { Unlock-Placa $p.Tok; $p.Tok = '' }
+        $u.Ini.Text = 'Tentar de novo'; $u.Ini.Enabled = $true; $u.Pau.Enabled = $false
+        $u.St.Text = "Falhou em ${nomeEt} (código $($r.Codigo)): $($r.Ultima)"; return
+    }
+    $p.Res[$r.Etapa] = $r; $pb.Maximum = [Math]::Max(1, $pb.Maximum); $pb.Value = $pb.Maximum; $lb.Text += "  — feito: $($r.Resumo)"
+    $p.Idx++
+    if ($p.Idx -lt $p.Plano.Count) { Start-PrepEtapa; return }
+    if ($p.Tok) { Unlock-Placa $p.Tok; $p.Tok = '' }
+    Add-Preparado $p.E $p.Res; $p.Fim = $true
+    $u.Ini.Text = 'Pronto'; $u.Ini.Enabled = $false; $u.Pau.Enabled = $false
+    $u.St.Text = "Pronto: jogo preparado para $($p.E.Nome). Pode fechar e jogar."
+}
+function Show-Preparar {
+    $cc = Get-Chamada (Resolve-Opcoes (Get-DaJanela)).Opcoes; $e = Get-Preparo $cc.Exe $cc.Build
+    if (-not $e.Pode) { [void][System.Windows.Forms.MessageBox]::Show((Get-TextoPreparo $e), 'GTA VI', 'OK', 'Information'); return }
+    $script:Prep = [pscustomobject]@{ E = $e; Plano = @(Get-PlanoPreparo $e); Idx = 0; Job = $null; Tok = ''; Res = @{}; Fim = $false }
+    $d = New-Object System.Windows.Forms.Form; $d.Text = 'Preparar o jogo'; $d.Font = $f.Font; $d.AutoScaleMode = 'Dpi'
+    $d.ClientSize = New-Object System.Drawing.Size(560, 360); $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.StartPosition = 'CenterParent'
+    $t = New-Ctl Label $d 16 10 528 30 "Preparar o jogo ($($e.Nome))"; $t.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+    New-Ctl Label $d 16 44 528 72 'Traduz os shaders do jogo e, se você já jogou neste PC, aquece os pipelines que as suas partidas usaram: a próxima partida trava menos. Leva alguns minutos e usa bastante o processador. Dá para pausar e continuar depois sem perder o que já foi feito. Uma vez por versão do jogo.' | Out-Null
+    $l1 = New-Ctl Label $d 16 120 528 22 'Etapa 1: traduzir os shaders'
+    $p1 = New-Object System.Windows.Forms.ProgressBar; $p1.Location = New-Object System.Drawing.Point(16, 144); $p1.Size = New-Object System.Drawing.Size(528, 18); $d.Controls.Add($p1)
+    $l2 = New-Ctl Label $d 16 170 528 22 $(if ($e.Historico) { 'Etapa 2: aquecer os pipelines das suas partidas' } else { 'Etapa 2: aquecer pipelines — pulada (ainda não há partidas neste PC; fica para depois de jogar)' })
+    $p2 = New-Object System.Windows.Forms.ProgressBar; $p2.Location = New-Object System.Drawing.Point(16, 194); $p2.Size = New-Object System.Drawing.Size(528, 18); $p2.Enabled = $e.Historico; $d.Controls.Add($p2)
+    $lS = New-Ctl Label $d 16 222 528 64 $(if ($e.Mudou) { 'A versão do jogo mudou desde a última preparação.' } else { '' })
+    $bI = New-Ctl Button $d 16 298 180 44 'Começar'; $bI.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $bP = New-Ctl Button $d 208 298 150 44 'Pausar'; $bP.Enabled = $false
+    $bF = New-Ctl Button $d 370 298 174 44 'Fechar'
+    $script:PrepUi = @{ L1 = $l1; L2 = $l2; Pb1 = $p1; Pb2 = $p2; St = $lS; Ini = $bI; Pau = $bP }
+    $bI.Add_Click({ Start-PrepEtapa }); $bP.Add_Click({ Suspend-Prep }); $bF.Add_Click({ $d.Close() })
+    $rel = New-Object System.Windows.Forms.Timer; $rel.Interval = 1000; $rel.Add_Tick({ Update-Prep }); $rel.Start()
+    $d.Add_FormClosing({ param($s, $ev)
+        if ($script:Prep.Job) {
+            $ok = [System.Windows.Forms.MessageBox]::Show('O preparo está rodando. Pausar e fechar? O que já foi feito fica no cache.', 'Preparar o jogo', 'YesNo', 'Question')
+            if ($ok -ne 'Yes') { $ev.Cancel = $true; return }
+            Suspend-Prep
+        } })
+    [void]$d.ShowDialog($f); $rel.Stop(); $rel.Dispose()
+    if ($script:Prep.Tok) { Unlock-Placa $script:Prep.Tok }
+    Update-Janela $null
+}
+
+# Tela de entrada sem convite. Devolve 'aberto', 'convite' ou '' (agora não).
+function Show-Entrada {
+    $d = New-Object System.Windows.Forms.Form; $d.Text = 'GTA VI — entrar na fila de testes'; $d.Font = $f.Font; $d.AutoScaleMode = 'Dpi'
+    $d.ClientSize = New-Object System.Drawing.Size(560, 420); $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.StartPosition = 'CenterParent'
+    $t = New-Ctl Label $d 16 12 528 30 $TxtAbertoTitulo; $t.Font = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+    New-Ctl Label $d 16 48 528 300 $TxtAberto | Out-Null
+    $bP = New-Ctl Button $d 16 360 180 44 'Participar'; $bP.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $bP.BackColor = [System.Drawing.Color]::FromArgb(30, 140, 60); $bP.ForeColor = [System.Drawing.Color]::White; $bP.FlatStyle = 'Flat'
+    $bC = New-Ctl Button $d 208 360 170 44 'Tenho um convite'
+    $bN = New-Ctl Button $d 390 360 154 44 'Agora não'
+    $script:EntradaEscolha = ''
+    $bP.Add_Click({ $script:EntradaEscolha = 'aberto'; $d.Close() }); $bC.Add_Click({ $script:EntradaEscolha = 'convite'; $d.Close() }); $bN.Add_Click({ $d.Close() })
+    $d.AcceptButton = $bP; $d.CancelButton = $bN
+    [void]$d.ShowDialog($f); $script:EntradaEscolha
+}
+# Pasta do jogo para a primeira inscrição (só quando o kit ainda não tem). Devolve a pasta, ou '' se a pessoa desistiu.
+function Select-PastaJogo {
+    while ($true) {
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog; $fb.ShowNewFolderButton = $false
+        $fb.Description = "Escolha a pasta onde o GTA VI está instalado (a que tem o $JogoExe)."
+        if ($fb.ShowDialog($f) -ne 'OK') { return '' }
+        if (Test-Path -LiteralPath (Join-Path $fb.SelectedPath $JogoExe)) { return $fb.SelectedPath }
+        $ok = [System.Windows.Forms.MessageBox]::Show("Essa pasta não tem o ${JogoExe}:`r`n$($fb.SelectedPath)`r`n`r`nEscolher outra?", 'GTA VI', 'YesNo', 'Warning')
+        if ($ok -ne 'Yes') { return '' }
+    }
+}
+
+$bJ.Add_Click({
+    if ((Get-ModoAba) -eq 'componentes') { $tabs.SelectedTab = $tJ; return }
+    $r = Resolve-Opcoes (Get-DaJanela); Save-Prefs $r.Opcoes
+    if ($L.Tipo -eq 'local' -and $r.Opcoes.Modo -in 'jogar', 'multiplayer') {
+        $cc = Get-Chamada $r.Opcoes; $pe = Get-Preparo $cc.Exe $cc.Build
+        if ($pe.Pode -and -not $pe.Feito -and -not $pe.Recusado) {
+            $ok = [System.Windows.Forms.MessageBox]::Show("$(Get-TextoPreparo $pe)`r`n`r`nSim: preparar agora (recomendado).`r`nNão: jogar assim mesmo (não pergunto de novo para esta versão).", 'GTA VI — preparar o jogo', 'YesNoCancel', 'Question')
+            if ($ok -eq 'Cancel') { return }
+            if ($ok -eq 'Yes') { Show-Preparar; return }
+            Add-Recusado $pe
+        }
+    }
+    if ($r.Opcoes.Modo -eq 'ajudar') {
+        $script:EstadoCache = $null; $e = Get-EstadoAjuda
+        if ($e.Disponivel -and $e.Acao -eq 'entrar' -and $e.Novo) {
+            if ($script:ProcAbrir -and -not $script:ProcAbrir.HasExited) { $lSt.Text = 'Inscrição em andamento; espere alguns segundos.'; return }
+            $esc = Show-Entrada; if (-not $esc) { return }
+            $o = Get-DaJanela; $o.Participar = $esc
+            if ($esc -eq 'aberto' -and -not $e.Pastas) { $o.Jogo = Select-PastaJogo; if (-not $o.Jogo) { return } }
+            $m = Start-Acao $o; $script:EstadoCache = $null
+            if ($m) { $lSt.Text = 'Nada foi feito.'; [void][System.Windows.Forms.MessageBox]::Show($m, 'GTA VI', 'OK', 'Warning'); return }
+            $lSt.Text = if ($esc -eq 'aberto') { 'Inscrevendo este PC no servidor de testes...' } else { 'Abri a janela do kit: siga as perguntas dela (pastas e convite).' }
+            Update-Janela $null; return
+        }
+    }
+    if ($r.Opcoes.Modo -eq 'multiplayer') {
+        $ok = [System.Windows.Forms.MessageBox]::Show("$TxtRedeMp`r`n`r`nEntrar no multiplayer como '$($r.Opcoes.Nome)'?", 'GTA VI — multiplayer usa a rede', 'YesNo', 'Warning')
+        if ($ok -ne 'Yes') { return }
+    }
+    if ($r.Opcoes.Modo -eq 'ajudar') { $script:EstadoCache = $null }   # decide com o estado mais novo
+    $m = Start-Acao $r.Opcoes
+    $script:EstadoCache = $null
+    if ($m) { $lSt.Text = 'Nada foi aberto.'; [void][System.Windows.Forms.MessageBox]::Show($m, 'GTA VI', 'OK', 'Warning'); return }
+    if ($r.Opcoes.Modo -eq 'ajudar') { $lSt.Text = 'Pedido enviado ao kit; o estado atualiza em alguns segundos.'; Update-Janela $null; return }
+    $f.Close()
+})
+
+$bPa.Add_Click({
+    $script:EstadoCache = $null; $e = Get-EstadoAjuda
+    if (-not $e.PodePararAgora) { Update-Janela $null; return }
+    $ok = [System.Windows.Forms.MessageBox]::Show("Parar agora fecha o jogo da medição na hora: isso descarta a medição em andamento ($($e.Texto)) e a tarefa volta para a fila.`r`n`r`n'Sair da fila' espera ela terminar e não perde nada.`r`n`r`nParar agora mesmo assim?", 'GTA VI — parar agora', 'YesNo', 'Warning')
+    if ($ok -ne 'Yes') { return }
+    $o = Get-DaJanela; $o.PararAgora = $true
+    $m = Start-Acao $o; $script:EstadoCache = $null
+    $lSt.Text = if ($m) { $m } else { 'Pedido enviado ao kit; o estado atualiza em alguns segundos.' }
+    Update-Janela $null
+})
+
+# Primeira abertura (PC local): oferece preparar o jogo se o exe escolhido ainda não foi preparado.
+$f.Add_Shown({
+    if ($L.Tipo -ne 'local' -or $env:LAUNCHER_SEM_PERGUNTA) { return }
+    $cc = Get-Chamada (Resolve-Opcoes (Get-DaJanela)).Opcoes; $pe = Get-Preparo $cc.Exe $cc.Build
+    if (-not $pe.Pode -or $pe.Feito -or $pe.Recusado) { return }
+    $ok = [System.Windows.Forms.MessageBox]::Show("$(Get-TextoPreparo $pe)`r`n`r`nPreparar agora?", 'GTA VI — preparar o jogo', 'YesNo', 'Question')
+    if ($ok -eq 'Yes') { Show-Preparar } else { Add-Recusado $pe; Update-Janela $null }
+})
+[void]$f.ShowDialog()

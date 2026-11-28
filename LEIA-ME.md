@@ -35,7 +35,8 @@ quem tem convite, por enquanto.
 - três imagens **só da janela do jogo**, reduzidas.
 
 O endereço do servidor de medições é fixo e público (está nos scripts do kit); ele só recebe os números, a ficha do
-hardware e os prints da janela do jogo.
+hardware e os prints da janela do jogo. O servidor **não registra o seu endereço IP**: guarda só um código
+embaralhado, para limitar abuso.
 
 **Não é enviado**: seu nome, nome de usuário do Windows, nome do computador, seus arquivos, caminhos de pastas.
 O seu PC é identificado só por um código aleatório criado na primeira vez. Não sai nenhum log de sessão de jogo.

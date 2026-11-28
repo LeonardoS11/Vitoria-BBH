@@ -533,7 +533,13 @@ class Pedido(BaseHTTPRequestHandler):
 
     # ---- utilidades ----
     def log_message(self, formato, *args):
-        sys.stderr.write("%s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), self.client_address[0], formato % args))
+        # Nunca grava o IP em claro (nem de convidadas nem de abertas/anônimos): só um hash curto com sal, para
+        # distinguir origens e depurar o limite por IP. O IP real só vive em memória, o tempo do pedido.
+        try:
+            origem = "ip#" + self.dados.ip_hash(self.client_address[0])[:12]
+        except Exception:
+            origem = "ip#?"
+        sys.stderr.write("%s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), origem, formato % args))
 
     def setup(self):
         super().setup()
@@ -647,6 +653,8 @@ class Pedido(BaseHTTPRequestHandler):
                 return self.responder(404, {"erro": "não encontrado"})
             if partes[1:] == ["abrir"] and metodo == "POST":
                 return self.abrir()      # kit 18: auto-registro, sem token
+            if partes[1:] in (["kit"], ["kit", "pacote"]) and metodo == "GET":
+                return self.kit_anonimo(partes[2:])   # kit 21: "há atualização?" do launcher, sem token (só leitura)
             quem = self.autenticar()
             if not quem:
                 return
@@ -815,6 +823,22 @@ class Pedido(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             self.responder(400, {"erro": "JSON inválido"})
             return None
+
+    def kit_anonimo(self, resto):
+        """Kit 21: versão anunciada do kit (com a assinatura do orquestrador) e o pacote DESSA versão, sem token.
+        Só leitura: não registra nada nem recebe nada além do pedido. Limite por IP como os outros anônimos."""
+        d = self.dados
+        self.connection.settimeout(TIMEOUT_ABERTA)
+        if not self.ip_ok():
+            return
+        kit = d.kit
+        if not isinstance(kit, dict) or not RE_SHA.match(str(kit.get("sha256", ""))):
+            return self.responder(404, {"erro": "nenhuma versão do kit anunciada"})
+        if not resto:
+            return self.responder(200, {"kit": {"versao": kit.get("versao"), "sha256": kit["sha256"], "assinatura": kit.get("assinatura", "")}})
+        if not d.limites.contar(("kitpacote", d.ip_hash(self.client_address[0])), 3600, 30):
+            return self.responder(429, {"erro": "downloads demais; tente mais tarde"})
+        return self.enviar_arquivo(d.caminho("exes", kit["sha256"] + ".exe"))
 
     def abrir(self):
         """Auto-registro sem convite. Corpo: {pedido: id aleatório do cliente (guarda o lugar na espera), ficha: {...}}."""

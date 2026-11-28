@@ -33,7 +33,8 @@ param(
     [ValidateSet('', '0', '1')][string]$FGDebug = '',
     [ValidateSet('', '0', '1')][string]$Som = '',
     [ValidateSet('', '0', '1')][string]$Mnk = '',
-    [ValidateSet('', 'estado', 'iniciar', 'pausar', 'executar')][string]$PrepararJogo = ''   # kit 20: "Preparar o jogo" (shaders + warm --used) pelo launcher
+    [ValidateSet('', 'estado', 'iniciar', 'pausar', 'executar')][string]$PrepararJogo = '',   # kit 20: "Preparar o jogo" (shaders + warm --used) pelo launcher
+    [ValidateSet('', 'verificar', 'aplicar')][string]$Atualizar = ''   # kit 21: o launcher verifica/aplica a versão nova do kit ao abrir
 )
 if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.json' }
 $arquivoParar = Join-Path $PSScriptRoot 'PARAR'
@@ -258,6 +259,80 @@ if ($Componentes -or $Baixar) {
     exit $(if ($rb.codigo -eq 0) { 0 } else { 1 })
 }
 
+# Atualização do kit: o servidor anuncia {versao, sha256, assinatura}. Só é aceita se a assinatura (chave do
+# orquestrador, a mesma dos executáveis) conferir, o zip bater com o SHA-256, só trouxer a lista fixa de arquivos,
+# os scripts não tiverem erro de sintaxe e o comum.ps1 for da versão anunciada. $Baixar: {param($sha,$zip,$v)}.
+function Install-KitPacote($Kit, [string]$Dir, [scriptblock]$Baixar) {
+    $v = [int]$Kit.versao; $sha = [string]$Kit.sha256
+    if ($sha -cnotmatch '^[0-9a-f]{64}$') { throw 'hash inválido' }
+    if (-not (Test-Assinatura 'kit' "$v $sha" ([string]$Kit.assinatura))) { throw 'assinatura não confere' }
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+    New-Item -ItemType Directory -Force $Dir | Out-Null
+    $zip = Join-Path $Dir "kit-$v.zip"; $novo = Join-Path $Dir 'novo'
+    & $Baixar $sha $zip $v
+    if ((Get-Sha256 $zip) -ne $sha) { throw 'o pacote baixado não confere com o SHA-256 anunciado' }
+    # ATENÇÃO: só estes arquivos entram numa atualização (e quem extrai é o worker ANTIGO). Arquivo novo no kit
+    # não chega aos PCs já instalados: ponha o conteúdo dentro do comum.ps1 (ex.: o script do Streamline, kit 14).
+    [void](Expand-ZipSeguro $zip $novo '^(worker\.ps1|rodar-lote\.ps1|comum\.ps1|LEIA-ME\.md|(iniciar|uma-tarefa|rodar-lote|parar|jogar)\.cmd|save/7952987A/(saves|storage)/[A-Za-z0-9._~/-]+)$' 20MB)
+    foreach ($f in 'worker.ps1', 'comum.ps1', 'rodar-lote.ps1') {
+        $erros = $null; [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $novo $f), [ref]$null, [ref]$erros)
+        if ($erros.Count) { throw "$f da versão nova tem erro de sintaxe" }
+    }
+    if ([IO.File]::ReadAllText((Join-Path $novo 'comum.ps1')) -notmatch ('(?m)^\$script:KitVersao\s*=\s*' + $v + '\s*$')) { throw 'o pacote não é da versão anunciada' }
+    if (Test-Path -LiteralPath (Join-Path $novo 'save')) {
+        $saveAtual = Join-Path $PSScriptRoot 'save'
+        if (Test-Path -LiteralPath $saveAtual) { Remove-Item -LiteralPath $saveAtual -Recurse -Force }
+    }
+    Copy-Item -Path (Join-Path $novo '*') -Destination $PSScriptRoot -Recurse -Force
+    Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Kit 21: o launcher pergunta ao abrir se há versão nova do kit, e aplica (-Atualizar verificar|aplicar; 1 linha JSON).
+# Usa só o canal de sempre (pacote do servidor do kit, assinado), pelas rotas SEM token: funciona até em kit recém-baixado,
+# sem configuração. Não envia nada além do pedido. Não corta medição: com medição em curso ou agente ligado, quem aplica
+# é o agente, entre uma tarefa e outra.
+if ($Atualizar) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
+    $cc = Read-Json $Config
+    $srv = if ($cc -and $cc.url) { @{ url = [string]$cc.url; token = ''; pin = [string]$cc.pin } } else { @{ url = $script:ServidorAberto.url; token = ''; pin = $script:ServidorAberto.pin } }
+    $saida = [ordered]@{ instalada = $script:KitVersao; disponivel = $null; ha_nova = $false; medindo = $false; agente = $false; resultado = ''; erro = '' }
+    $mx = $null; try { $saida.agente = [Threading.Mutex]::TryOpenExisting('Global\KitTestesVictory', [ref]$mx) } catch [UnauthorizedAccessException] { $saida.agente = $true } catch {}; if ($mx) { $mx.Dispose() }
+    if ($cc -and $cc.trabalho) { try { $saida.medindo = Test-MedicaoRodando @{ trabalho = [string]$cc.trabalho; exe_nome = [string]$cc.exe_nome } } catch {} }
+    $r = $null
+    try { $r = Invoke-Api $srv 'GET' '/api/kit' -TimeoutS 5 } catch {}
+    if (-not $r -or $r.status -ne 200 -or -not $r.json.kit) {
+        $saida.resultado = 'nao_verificado'; $saida.erro = 'não deu para verificar atualização (sem rede ou servidor fora do ar)'
+    } else {
+        $kitS = $r.json.kit; $saida.disponivel = [int]$kitS.versao; $saida.ha_nova = ($saida.disponivel -gt $script:KitVersao)
+        if (-not $saida.ha_nova) { $saida.resultado = 'atualizado' }
+        elseif ($Atualizar -eq 'verificar') { $saida.resultado = 'ha_nova' }
+        elseif ($saida.medindo) { $saida.resultado = 'adiada'; $saida.erro = 'há uma medição em curso: o kit atualiza quando ela terminar' }
+        elseif ($saida.agente) { $saida.resultado = 'pelo_agente'; $saida.erro = 'a fila de testes está ligada: o próprio agente atualiza entre uma tarefa e outra' }
+        else {
+            $ex = Enter-ExclusaoKit
+            if (-not $ex) { $saida.resultado = 'pelo_agente'; $saida.erro = 'outro processo do kit está rodando: ele atualiza sozinho' }
+            else {
+                try {
+                    $dirA = if ($cc -and $cc.trabalho) { Join-Path ([string]$cc.trabalho) 'atualizacao' } else { Join-Path $env:TEMP 'kit-victory-atualizacao' }
+                    Install-KitPacote $kitS $dirA {
+                        param($sha, $zip, $v)
+                        $b = Invoke-Api $srv 'GET' '/api/kit/pacote' -ArquivoSaida $zip -TimeoutS 120
+                        if ($b.status -ne 200) { throw "o servidor não entregou o pacote da versão $v (HTTP $($b.status))" }
+                    }
+                    $saida.resultado = 'aplicada'
+                } catch { $saida.resultado = 'recusada'; $saida.erro = "atualização recusada: $($_.Exception.Message)" }
+                finally { try { $ex.ReleaseMutex() } catch {}; $ex.Dispose() }
+                if ($saida.resultado -eq 'aplicada') {
+                    # Os scripts novos já estão na pasta; o worker novo regrava o launcher embutido (launcher.ps1 .novo -> troca).
+                    $s2 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'worker.ps1') -Atualizar verificar -Config $Config
+                    try { $j2 = (@($s2) -join '') | ConvertFrom-Json; $saida.instalada = [int]$j2.instalada } catch {}
+                }
+            }
+        }
+    }
+    [Console]::Out.WriteLine(([pscustomobject]$saida | ConvertTo-Json -Compress)); exit 0
+}
+
 # Kit 20: "Preparar o jogo" (rodado em segundo plano pelo -PrepararJogo iniciar). Mesmo cache e mesmas marcas do Jogar.
 if ($PrepararJogo -eq 'executar') {
     $script:ArquivoPreparo = $arquivoPreparo
@@ -414,33 +489,13 @@ function Wait-Kit([int]$Segundos) {
 $script:kitRecusado = 0
 function Test-KitNovo($Kit) { return ($Kit -and ([int]$Kit.versao -gt $script:KitVersao) -and ([int]$Kit.versao -ne $script:kitRecusado)) }
 function Update-Kit($Cfg, $Kit) {
-    $v = [int]$Kit.versao; $sha = [string]$Kit.sha256
     try {
-        if ($sha -cnotmatch '^[0-9a-f]{64}$') { throw 'hash inválido' }
-        if (-not (Test-Assinatura 'kit' "$v $sha" ([string]$Kit.assinatura))) { throw 'assinatura não confere' }
-        $dir = Join-Path $Cfg.trabalho 'atualizacao'
-        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-        $zip = Join-Path $dir "kit-$v.zip"; $novo = Join-Path $dir 'novo'
-        Get-Blob $Cfg $sha $zip '' "a versão $v do kit"
-        # ATENÇÃO: só estes arquivos entram numa atualização (e quem extrai é o worker ANTIGO). Arquivo novo no kit
-        # não chega aos PCs já instalados: ponha o conteúdo dentro do comum.ps1 (ex.: o script do Streamline, kit 14).
-        [void](Expand-ZipSeguro $zip $novo '^(worker\.ps1|rodar-lote\.ps1|comum\.ps1|LEIA-ME\.md|(iniciar|uma-tarefa|rodar-lote|parar|jogar)\.cmd|save/7952987A/(saves|storage)/[A-Za-z0-9._~/-]+)$' 20MB)
-        foreach ($f in 'worker.ps1', 'comum.ps1', 'rodar-lote.ps1') {
-            $erros = $null; [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $novo $f), [ref]$null, [ref]$erros)
-            if ($erros.Count) { throw "$f da versão nova tem erro de sintaxe" }
-        }
-        if ([IO.File]::ReadAllText((Join-Path $novo 'comum.ps1')) -notmatch ('(?m)^\$script:KitVersao\s*=\s*' + $v + '\s*$')) { throw 'o pacote não é da versão anunciada' }
-        if (Test-Path -LiteralPath (Join-Path $novo 'save')) {
-            $saveAtual = Join-Path $PSScriptRoot 'save'
-            if (Test-Path -LiteralPath $saveAtual) { Remove-Item -LiteralPath $saveAtual -Recurse -Force }
-        }
-        Copy-Item -Path (Join-Path $novo '*') -Destination $PSScriptRoot -Recurse -Force
-        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Kit "Kit atualizado da versão $($script:KitVersao) para a $v. Reiniciando..." 'Green'
+        Install-KitPacote $Kit (Join-Path $Cfg.trabalho 'atualizacao') { param($sha, $zip, $v) Get-Blob $Cfg $sha $zip '' "a versão $v do kit" }
+        Write-Kit "Kit atualizado da versão $($script:KitVersao) para a $([int]$Kit.versao). Reiniciando..." 'Green'
         return $true
     } catch {
-        $script:kitRecusado = $v
-        Write-Kit "Atualização do kit para a versão $v recusada ($($_.Exception.Message)); sigo na versão $($script:KitVersao)." 'Yellow'
+        $script:kitRecusado = [int]$Kit.versao
+        Write-Kit "Atualização do kit para a versão $([int]$Kit.versao) recusada ($($_.Exception.Message)); sigo na versão $($script:KitVersao)." 'Yellow'
         return $false
     }
 }

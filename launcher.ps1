@@ -15,12 +15,13 @@
 #   -Simular -Modo componentes [-Pacote streamline|fidelityfx]   estado das DLLs dos fabricantes e o que baixaria (sem rede)
 #   -Simular -Modo preparar [opções]   o que "Preparar o jogo" faria para o exe dessas opções (sem rodar nada)
 #   -Preparar [opções] [-LimiteWarm N]  prepara no console (traduz shaders; aquece pipelines se houver histórico); só PC local
+#   -Simular -Modo atualizar   o que a verificação de atualização do kit faria ao abrir (kit 21: worker -Atualizar)
 #           (-Modo ajudar = "Entrar na fila de testes", o mesmo do iniciar.cmd do kit)
 #           (o que não for passado vem das preferências salvas; senão do padrão)
 #           -PlacaFingida '<nome>' -HagsFingido 0|1|2 simulam outra placa (só com -Simular)
 param(
     [switch]$Simular, [switch]$Executar, [switch]$InjetarMp, [string]$Token = '',
-    [ValidateSet('jogar','ajudar','multiplayer','componentes','preparar')][string]$Modo,
+    [ValidateSet('jogar','ajudar','multiplayer','componentes','preparar','atualizar')][string]$Modo,
     [switch]$Preparar, [int]$LimiteWarm = 0,
     [ValidateSet('streamline','fidelityfx')][string]$Pacote,
     [ValidateSet('S','X')][string]$Console,
@@ -50,9 +51,9 @@ function Get-Layout {
         # Contrato do kit 17 (nota kit-layout-para-launcher.md): o launcher só chama o worker.ps1; exe, variáveis e
         # perfil vêm assinados do servidor do kit. config.json desta pasta é do kit: as preferências vão em launcher.json.
         $L = [ordered]@{ Tipo = 'kit'; Raiz = $Pasta; Prefs = (Join-Path $Pasta 'launcher.json')
-            Worker = $worker; CmdIniciar = (Join-Path $Pasta 'iniciar.cmd'); Versao = ''; TemAgente = $false; TemNomeOnline = $false; TemAbrir = $false; TemComponentes = $false; TemPreparar = $false; TemOpcoes = $false }
+            Worker = $worker; CmdIniciar = (Join-Path $Pasta 'iniciar.cmd'); Versao = ''; TemAgente = $false; TemNomeOnline = $false; TemAbrir = $false; TemComponentes = $false; TemPreparar = $false; TemOpcoes = $false; TemAtualizar = $false }
         try { $m = [regex]::Match([IO.File]::ReadAllText($comum), '(?m)^\$script:KitVersao\s*=\s*(\d+)'); if ($m.Success) { $L.Versao = $m.Groups[1].Value } } catch {}
-        try { $w = [IO.File]::ReadAllText($worker); $L.TemAgente = $w -match '\$Agente\b'; $L.TemNomeOnline = $w -match '\$NomeOnline\b'; $L.TemAbrir = $w -match "'abrir'"; $L.TemComponentes = $w -match '\$Componentes\b'; $L.TemPreparar = $w -match '\$PrepararJogo\b'; $L.TemOpcoes = $w -match '\$JogarOpcoes\b' } catch {}
+        try { $w = [IO.File]::ReadAllText($worker); $L.TemAgente = $w -match '\$Agente\b'; $L.TemNomeOnline = $w -match '\$NomeOnline\b'; $L.TemAbrir = $w -match "'abrir'"; $L.TemComponentes = $w -match '\$Componentes\b'; $L.TemPreparar = $w -match '\$PrepararJogo\b'; $L.TemOpcoes = $w -match '\$JogarOpcoes\b'; $L.TemAtualizar = $w -match '\$Atualizar\b' } catch {}
         return [pscustomobject]$L
     }
     # PC de quem organiza: o layout inteiro vem de launcher.local.json (não publicado). Campos:
@@ -65,7 +66,7 @@ function Get-Layout {
     try { $j = Get-Content -LiteralPath $arq -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop }
     catch { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = "launcher.local.json inválido: $($_.Exception.Message)" } }
     $L = [ordered]@{ Tipo = 'local'; Prefs = (Join-Path $Pasta 'config.json'); MpLog = (Join-Path $Pasta 'multiplayer.log') }
-    foreach ($k in 'Testar', 'GameDir', 'ExeJogavel', 'NomeJogavel', 'ExeDlss', 'NomeDlss', 'ExeUnico', 'NomeUnico', 'MnkIni', 'Streamline', 'FidelityFX',
+    foreach ($k in 'Testar', 'GameDir', 'ExeJogavel', 'NomeJogavel', 'ExeDlss', 'NomeDlss', 'ExeUnico', 'NomeUnico', 'MnkIni', 'MnkIniVeiculo', 'MnkIniAntigo', 'Streamline', 'FidelityFX',
                    'BaixarStreamline', 'BaixarFidelityFX', 'CacheDir', 'DataDir', 'Trinco', 'MpScript') { $L[$k] = [string]$j.$k }
     $L.UnicoVars = [ordered]@{}; if ($j.UnicoVars) { foreach ($pr in $j.UnicoVars.PSObject.Properties) { if ($pr.Name -like 'VICTORY_*') { $L.UnicoVars[$pr.Name] = [string]$pr.Value } } }
     $L.DlssFsr = [bool]$j.DlssFsr; $L.UnicoFsr = [bool]$j.UnicoFsr; $L.MpPreciso = @($j.MpPreciso | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -98,12 +99,21 @@ function Get-BuildDlss {
 }
 # O exe que vai rodar tem a geração de quadros FSR 3 da AMD?
 function Test-ExeFsr { if ($L.ExeUnico) { $L.UnicoFsr } else { [bool]($script:Dlss -and $script:Dlss.Fsr) } }
+# Arquivo de teclas para um exe. Desde a troca da sessão do MnK (28/11 17:30) o MnkIni (bindings.ini) tem o conteúdo novo
+# (modo veículo e menu): vale para os exes com o marcador "VehicleToggle" (z42+, k2/k3). Exes sem ele recusariam as linhas
+# novas: usam o MnkIniAntigo (bindings-antigo.ini), como os jogar-z40/z41/mnk. MnkIniVeiculo (antes da troca) ainda é aceito.
+function Get-MnkIniPara([string]$exe) {
+    $veic = $exe -and (Test-ExeTexto $exe 'VehicleToggle')
+    if ($veic -and $L.MnkIniVeiculo -and (Test-Path -LiteralPath $L.MnkIniVeiculo)) { return $L.MnkIniVeiculo }
+    if (-not $veic -and $L.MnkIniAntigo -and (Test-Path -LiteralPath $L.MnkIniAntigo)) { return $L.MnkIniAntigo }
+    $L.MnkIni
+}
 # Mouse e teclado: '' se dá para ligar, senão o motivo. Só no exe único (as builds z32/d4 não têm).
 function Get-MnkFalta {
     if (Test-KitOpcoes) { $k = Get-OpcoesKit; if ($k.aceita.mnk) { return '' }; return $(if ($k.porque.mnk) { [string]$k.porque.mnk } else { 'esta versão do jogo não tem' }) }
     if ($L.Tipo -ne 'local') { return 'no kit, quem escolhe é quem organiza os testes' }
     if (-not $L.ExeUnico) { return 'só na versão única do jogo (ainda não há uma)' }
-    if (-not $L.MnkIni -or -not (Test-Path -LiteralPath $L.MnkIni)) { return 'falta o arquivo de teclas (MnkIni)' }
+    $ini = Get-MnkIniPara $L.ExeUnico; if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { return 'falta o arquivo de teclas (MnkIni)' }
     ''
 }
 
@@ -181,6 +191,117 @@ function Get-OpcoesKit {
     $s = @(); try { $s = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -JogarOpcoes 2>$null } catch {}
     $script:OpcCache = Read-JogarOpcoes $s; $script:OpcPronto = $true; $script:OpcCache
 }
+# ---- atualização do kit ao abrir (kit 21; contrato da sessão do kit): "worker.ps1 -Atualizar verificar|aplicar".
+# As duas imprimem 1 linha JSON {instalada, disponivel, ha_nova, medindo, agente, resultado, erro}.
+#   verificar.resultado: atualizado | ha_nova | nao_verificado (sem rede/servidor; ~5 s de rede, ~7 s com o PowerShell).
+#   aplicar.resultado:   aplicada (scripts novos e launcher.ps1/.cmd regravados: reabrir) | adiada (medição em curso) |
+#                        pelo_agente (a fila está ligada e o agente aplica entre tarefas) | recusada (assinatura/hash) |
+#                        atualizado | nao_verificado.
+# Aqui tudo em segundo plano, com teto de $TetoVerificar s. Trocar o launcher.ps1 com ele aberto não estraga esta janela
+# (o PowerShell já leu o script); depois reabre pelo launcher.cmd. $env:LAUNCHER_ATUALIZAR_FINGIDO (JSON) só para testes.
+$TetoVerificar = 12
+$ArqAtualizado = Join-Path $env:TEMP 'launcher-kit-atualizado.json'   # a janela reaberta mostra "atualizado agora de N para M"
+function Read-LinhaJson([string[]]$linhas) {
+    $j = @($linhas) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
+    if ($j) { try { return ($j | ConvertFrom-Json) } catch {} }
+    $null
+}
+function Read-SaidaProcesso([string]$arq) {   # stdout redirecionado de um powershell filho: UTF-8, senão OEM
+    try { $b = [IO.File]::ReadAllBytes($arq)
+          $s = try { (New-Object Text.UTF8Encoding($false, $true)).GetString($b) } catch { [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage).GetString($b) }
+          return @($s -split "`r?`n") } catch { return @() }
+}
+function Start-ProcWorker([string[]]$argsW, [string]$nome) {
+    $f = Join-Path $env:TEMP "launcher-$nome-$PID.txt"; Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+    $p = Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $L.Raiz -RedirectStandardOutput $f -PassThru -ErrorAction Stop -ArgumentList (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"") + $argsW)
+    try { [void]$p.Handle } catch {}
+    [pscustomobject]@{ Proc = $p; Arq = $f; Inicio = Get-Date }
+}
+# Estado: '' (sem recurso) | verificando | atualizado | disponivel-ocupado | atualizando | reabrindo | falhou
+function Request-Atualizacao {
+    if ($L.Tipo -ne 'kit' -or -not $L.TemAtualizar) { return }
+    if ($env:LAUNCHER_ATUALIZAR_FINGIDO) { $script:AtuInfo = $env:LAUNCHER_ATUALIZAR_FINGIDO | ConvertFrom-Json; Set-DecisaoAtualizacao; return }
+    try { $script:AtuJob = Start-ProcWorker @('-Atualizar', 'verificar') 'atualizar'; $script:AtuEstado = 'verificando' }
+    catch { $script:AtuEstado = 'falhou'; $script:AtuErro = "não consegui perguntar ao kit: $($_.Exception.Message)" }
+}
+function Set-DecisaoAtualizacao {
+    $i = $script:AtuInfo
+    if (-not $i) { $script:AtuEstado = 'falhou'; if (-not $script:AtuErro) { $script:AtuErro = 'o kit não respondeu' }; return }
+    switch ([string]$i.resultado) {
+        'atualizado' { $script:AtuEstado = 'atualizado' }
+        'ha_nova'    { if ($i.medindo) { $script:AtuEstado = 'aviso'; $script:AtuErro = 'há medição em curso: o kit atualiza quando ela terminar' } else { $script:AtuEstado = 'atualizar' } }   # a janela começa o aplicar
+        default      { $script:AtuEstado = 'falhou'; $script:AtuErro = $(if ($i.erro) { [string]$i.erro } else { "resposta inesperada do kit ($($i.resultado))" }) }
+    }
+}
+# Resultado do aplicar (pelo JSON; o código de saída não importa).
+function Set-ResultadoAplicar($i) {
+    if ($i) { $script:AtuInfo = $i }
+    switch ([string]$i.resultado) {
+        'aplicada'    { $script:AtuEstado = 'reabrindo'
+                        try { ([pscustomobject]@{ de = [string]$script:AtuDe; para = [string]$i.instalada; quando = (Get-Date -Format s) } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $ArqAtualizado -Encoding UTF8 } catch {} }
+        'adiada'      { $script:AtuEstado = 'aviso'; $script:AtuErro = $(if ($i.erro) { [string]$i.erro } else { 'há medição em curso: o kit atualiza quando ela terminar' }) }
+        'pelo_agente' { $script:AtuEstado = 'aviso'; $script:AtuErro = $(if ($i.erro) { [string]$i.erro } else { 'a fila de testes está ligada: o agente atualiza o kit entre as tarefas' }) }
+        'atualizado'  { $script:AtuEstado = 'atualizado' }
+        'recusada'    { $script:AtuEstado = 'falhou'; $script:AtuErro = "atualização recusada: $([string]$i.erro)" }
+        default       { $script:AtuEstado = 'falhou'; $script:AtuErro = $(if ($i -and $i.erro) { [string]$i.erro } elseif ($script:AtuErro) { $script:AtuErro } else { 'a atualização não respondeu' }) }
+    }
+}
+function Start-AplicarAtualizacao {
+    if ($script:AtuEstado -ne 'atualizar') { return }
+    $script:AtuDe = if ($script:AtuInfo.instalada) { $script:AtuInfo.instalada } else { $L.Versao }
+    if ($env:LAUNCHER_ATUALIZAR_FINGIDO -and -not $env:LAUNCHER_ATUALIZAR_APLICA) { $script:AtuEstado = 'atualizando'; return }   # teste: não aplica
+    try { $script:AplJob = Start-ProcWorker @('-Atualizar', 'aplicar') 'aplicar'; $script:AtuEstado = 'atualizando' }
+    catch { $script:AtuEstado = 'falhou'; $script:AtuErro = "não consegui atualizar: $($_.Exception.Message)" }
+}
+# Chamado pelo relógio. Devolve $true quando o estado mudou (a janela se redesenha).
+function Receive-Atualizacao {
+    $jb = $script:AtuJob
+    if ($jb) {
+        if (-not $jb.Proc.HasExited -and ((Get-Date) - $jb.Inicio).TotalSeconds -lt $TetoVerificar) { return $false }
+        $script:AtuJob = $null
+        if (-not $jb.Proc.HasExited) { & taskkill.exe /PID $jb.Proc.Id /T /F 2>&1 | Out-Null; $script:AtuInfo = $null; $script:AtuErro = "sem resposta em $TetoVerificar s" }
+        else { $script:AtuInfo = Read-LinhaJson (Read-SaidaProcesso $jb.Arq) }
+        Remove-Item -LiteralPath $jb.Arq -ErrorAction SilentlyContinue
+        Set-DecisaoAtualizacao; Start-AplicarAtualizacao; return $true
+    }
+    $ap = $script:AplJob
+    if ($ap -and $ap.Proc.HasExited) {
+        $script:AplJob = $null; $sai = Read-SaidaProcesso $ap.Arq; Remove-Item -LiteralPath $ap.Arq -ErrorAction SilentlyContinue
+        $ji = Read-LinhaJson $sai
+        if (-not $ji) { $script:AtuErro = "a atualização não respondeu: $(@($sai | Where-Object { $_.Trim() }) | Select-Object -Last 1)" }
+        Set-ResultadoAplicar $ji
+        return $true
+    }
+    $false
+}
+function Get-TextoAtualizacao {
+    $i = $script:AtuInfo; $v = if ($i -and $i.instalada) { $i.instalada } else { $L.Versao }; $n = if ($i) { $i.disponivel } else { '' }
+    if ($script:AtuAgora -and $script:AtuEstado -in '', 'verificando', 'atualizado') { return "Kit versão $v — atualizado agora de $($script:AtuAgora.de) para $($script:AtuAgora.para)" }
+    switch ($script:AtuEstado) {
+        'verificando' { "Kit versão $v — procurando atualização..." }
+        'atualizado'  { "Kit versão $v — atualizado" }
+        'atualizar'   { "Kit versão $v — atualizando para $n..." }
+        'atualizando' { "Atualizando o kit de $v para $n... (a janela reabre sozinha)" }
+        'reabrindo'   { "Kit atualizado para $(if ($i.instalada) {$i.instalada} else {$n}): reabrindo..." }
+        'aviso'       { "Kit versão $v$(if ($n -and "$n" -ne "$v") {" (versão $n disponível)"}) — $($script:AtuErro)" }
+        'falhou'      { "Kit versão $v — $(if ($script:AtuErro -like 'não deu*' -or $script:AtuErro -like 'atualização recusada*') {$script:AtuErro} else {"não verificado ($($script:AtuErro))"})" }
+        default       { "Kit de testes do projeto$(if ($L.Versao) {", versão $($L.Versao)"})" }
+    }
+}
+# Janela reaberta logo depois de um "aplicada": mostra "atualizado agora de N para M" (marcador de até 5 min).
+function Read-AtualizadoAgora {
+    try { if (Test-Path -LiteralPath $ArqAtualizado) {
+        $m = Get-Content -LiteralPath $ArqAtualizado -Raw -Encoding UTF8 | ConvertFrom-Json; Remove-Item -LiteralPath $ArqAtualizado -ErrorAction SilentlyContinue
+        if (((Get-Date) - [datetime]$m.quando).TotalMinutes -lt 5) { return $m } } } catch {}
+    $null
+}
+# Reabre pelo .cmd do kit (que o aplicar também regravou) e fecha esta janela.
+function Restart-Launcher {
+    $cmd = Join-Path $Pasta 'launcher.cmd'
+    if (Test-Path -LiteralPath $cmd) { Start-Process -FilePath $cmd -WorkingDirectory $Pasta | Out-Null }
+    else { Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $Pasta -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Pasta 'launcher.ps1')`"") | Out-Null }
+}
+
 # As opções que vão ao "worker.ps1 -Jogar" (lista fechada; o kit valida de novo).
 function Get-ArgsOpcoesKit($o) {
     $k = Get-OpcoesKit; $fg = if ($o.FG -eq '1' -and $k -and $k.fgmodo -ne 'off') { $k.fgmodo } else { 'off' }
@@ -463,10 +584,10 @@ function Get-Chamada($o) {
     if ($L.ExeUnico) { foreach ($k in $L.UnicoVars.Keys) { $z[$k] = $L.UnicoVars[$k] } }   # o que a receita do exe único soma à da z32
     if ($o.RT -eq '1')   { $z.VICTORY_SKIP_PIPELINES = 'none' }   # sem o corte dos shaders de ray tracing
     if ($o.Chao -eq '1') { $z.VICTORY_REMAP_SYNC = '0' }          # d* -SemRemapSync
-    if ($o.Mnk -eq '1')  { $z.VICTORY_MNK_BINDINGS = $L.MnkIni }   # jogar-mnk: teclas do arquivo; cursor preso, Alt-Tab solta
     if ($L.ExeUnico) { $exe = $L.ExeUnico; $nb = $L.NomeUnico }
     elseif ($o.Build -eq 'dlss') { $exe = $script:Dlss.Exe; $nb = $script:Dlss.Nome }
     else { $exe = $L.ExeJogavel; $nb = $L.NomeJogavel }
+    if ($o.Mnk -eq '1') { $z.VICTORY_MNK_BINDINGS = Get-MnkIniPara $exe }   # jogar-mnk: teclas do arquivo; cursor preso, Alt-Tab solta
     [pscustomobject]@{
         Exe = $exe; Build = $nb
         Console = $(if ($o.Console -eq 'X') { 'series-x' } else { 'series-s' }); ComSom = ($o.Som -eq '1'); Extra = $z
@@ -488,10 +609,19 @@ function Get-ShaExe([string]$exe) {
     $script:ShaCache[$k]
 }
 function Read-Preparado {
-    try { if (Test-Path -LiteralPath $ArqPreparado) { $p = Get-Content -LiteralPath $ArqPreparado -Raw -Encoding UTF8 | ConvertFrom-Json; return [pscustomobject]@{ feitos = @($p.feitos | Where-Object { $_ }); recusado = @($p.recusado | Where-Object { $_ }) } } } catch {}
-    [pscustomobject]@{ feitos = @(); recusado = @() }
+    try { if (Test-Path -LiteralPath $ArqPreparado) { $p = Get-Content -LiteralPath $ArqPreparado -Raw -Encoding UTF8 | ConvertFrom-Json; return [pscustomobject]@{ feitos = @($p.feitos | Where-Object { $_ }); recusado = @($p.recusado | Where-Object { $_ }); ultimo = $p.ultimo } } } catch {}
+    [pscustomobject]@{ feitos = @(); recusado = @(); ultimo = $null }
 }
-function Save-Preparado($p) { try { ([pscustomobject]@{ feitos = @($p.feitos); recusado = @($p.recusado) } | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $ArqPreparado -Encoding UTF8 } catch {} }
+function Save-Preparado($p) { try { ([pscustomobject]@{ feitos = @($p.feitos); recusado = @($p.recusado); ultimo = $p.ultimo } | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $ArqPreparado -Encoding UTF8 } catch {} }
+# PC local, ao abrir: o exe único (ou o jogável) mudou de hash desde a última abertura? Guarda o de agora para a próxima.
+function Test-ExeMudouDesdeUltima([switch]$SoLer) {
+    if ($L.Tipo -ne 'local') { return $false }
+    $exe = if ($L.ExeUnico) { $L.ExeUnico } else { $L.ExeJogavel }; $sha = Get-ShaExe $exe; if (-not $sha) { return $false }
+    $p = Read-Preparado; $u = $p.ultimo
+    $mudou = [bool]($u -and $u.exe -eq $exe -and $u.sha -and $u.sha -ne $sha)
+    if (-not $SoLer -and (-not $u -or $u.sha -ne $sha -or $u.exe -ne $exe)) { $p.ultimo = [pscustomobject]@{ exe = $exe; sha = $sha; quando = (Get-Date -Format s) }; Save-Preparado $p }
+    $mudou
+}
 # Kit 20: "worker.ps1 -PrepararJogo estado" (uma linha JSON, sem rede). $env:LAUNCHER_PREPARO_FINGIDO (JSON) só para testes.
 function Get-EstadoPreparoKit([switch]$Agora) {
     if ($env:LAUNCHER_PREPARO_FINGIDO) { return ($env:LAUNCHER_PREPARO_FINGIDO | ConvertFrom-Json) }
@@ -529,7 +659,7 @@ function Get-TextoPreparo($e) {
     if (-not $e.Pode) { return "Preparar o jogo: indisponível ($($e.Porque))." }
     if ($e.Kit -and $e.Kit.rodando) { return "Preparando o jogo ($($e.Nome)): $(if ($e.Kit.etapa -eq 'warm') {'aquecendo pipelines'} else {'traduzindo shaders'}) $($e.Kit.feitos) de $($e.Kit.total)." }
     if ($e.Feito) { $q = ''; try { if ($e.Feito.quando) { $q = " em $(([datetime]$e.Feito.quando).ToString('dd/MM HH:mm'))" } } catch {}; return "Jogo preparado para esta versão ($($e.Nome))$q." }
-    if ($e.Mudou) { return "A versão do jogo ($($e.Nome)) mudou desde a última preparação: prepare de novo para evitar travadas." }
+    if ($e.Mudou -or ($script:ExeMudou -and $L.Tipo -eq 'local')) { return "A versão do jogo ($($e.Nome)) mudou$(if ($script:ExeMudou) {' desde a última abertura'} else {' desde a última preparação'}): prepare de novo para evitar travadas." }
     "Jogo não preparado ($($e.Nome)): a primeira partida pode travar enquanto compila. Prepare antes (uns minutos)."
 }
 function Add-Preparado($e, $res) {
@@ -599,8 +729,8 @@ function Format-Eta($r) {
 $SensPadrao = 0.135; $SensMin = 0.03; $SensMax = 0.40; $SensPasso = 0.005
 $RegexSens = '(?m)^([ \t]*Sensitivity[ \t]*=[ \t]*)([0-9]*\.?[0-9]+)'
 function Get-SensMnk {
-    if (-not $L.MnkIni -or -not (Test-Path -LiteralPath $L.MnkIni)) { return $null }
-    try { $m = [regex]::Match([IO.File]::ReadAllText($L.MnkIni, [Text.Encoding]::UTF8), $RegexSens)
+    $ini = Get-MnkIniPara $L.ExeUnico; if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { return $null }
+    try { $m = [regex]::Match([IO.File]::ReadAllText($ini, [Text.Encoding]::UTF8), $RegexSens)
           if ($m.Success) { return [double]::Parse($m.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture) } } catch {}
     $null
 }
@@ -609,15 +739,20 @@ function Get-SensMnk {
 # tela avisa. Modo veículo (Vehicle.*, VehicleToggle, VehicleSwitch, CapsLock) só nas builds que o conhecem (k2+).
 $MnkCampos = @('MoveUp', 'MoveDown', 'MoveLeft', 'MoveRight', 'RT', 'LT', 'A', 'B', 'X', 'Y', 'LB', 'RB', 'LS', 'RS', 'Menu', 'View', 'DpadUp', 'DpadDown', 'DpadLeft', 'DpadRight')
 $MnkNomesTecla = @('Mouse1', 'Mouse2', 'Mouse3', 'Mouse4', 'Mouse5', 'Shift', 'Ctrl', 'Alt', 'Enter', 'Esc', 'Space', 'Tab', 'Backspace', 'Up', 'Down', 'Left', 'Right')
-function Test-ExeVeiculo([string]$exe) {
+# O exe conhece um recurso do MnK? Marcadores combinados com a sessão do MnK (conferidos no binário): "VehicleToggle"
+# (modo veículo, k2+) e, para o modo menu (k3+), o log "menu mode switched" — o nome MenuToggle não fica como texto
+# contíguo no exe. Guardado por SHA do exe.
+function Test-ExeTexto([string]$exe, [string]$texto) {
     $sha = Get-ShaExe $exe; if (-not $sha) { return $false }
-    if (-not $script:VeicCache) { $script:VeicCache = @{} }
-    if (-not $script:VeicCache.ContainsKey($sha)) { $ok = $false; try { $ok = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)).Contains('VehicleToggle') } catch {}; $script:VeicCache[$sha] = $ok }
-    $script:VeicCache[$sha]
+    if (-not $script:ExeTxtCache) { $script:ExeTxtCache = @{} }
+    if (-not $script:ExeTxtCache.ContainsKey($sha)) { $t = ''; try { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)) } catch {}
+        $script:ExeTxtCache[$sha] = @{ VehicleToggle = $t.Contains('VehicleToggle'); MenuToggle = $t.Contains('menu mode switched') } }
+    [bool]$script:ExeTxtCache[$sha][$texto]
 }
-# Devolve {Ok, Erro, Carro}: Erro = '' ou "linha N: motivo"; Carro = resumo do modo veículo ('' se não houver).
-function Test-ArquivoTeclas([string]$ini, [bool]$temVeiculo) {
-    $r = [ordered]@{ Ok = $true; Erro = ''; Carro = '' }
+function Test-ExeVeiculo([string]$exe) { Test-ExeTexto $exe 'VehicleToggle' }
+# Devolve {Ok, Erro, Carro, Menu}: Erro = '' ou "linha N: motivo"; Carro/Menu = resumos ('' se não houver).
+function Test-ArquivoTeclas([string]$ini, [bool]$temVeiculo, [bool]$temMenu = $false) {
+    $r = [ordered]@{ Ok = $true; Erro = ''; Carro = ''; Menu = '' }
     if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { $r.Ok = $false; $r.Erro = 'arquivo de teclas não encontrado'; return [pscustomobject]$r }
     $linhas = [IO.File]::ReadAllText($ini, [Text.Encoding]::UTF8) -split "`r?`n"; $v = @{}
     for ($i = 0; $i -lt $linhas.Count; $i++) {
@@ -626,10 +761,16 @@ function Test-ArquivoTeclas([string]$ini, [bool]$temVeiculo) {
         if ($p -lt 1) { $r.Ok = $false; $r.Erro = "linha ${n}: falta o '='"; break }
         $nome = $s.Substring(0, $p).Trim(); $val = $s.Substring($p + 1).Trim()
         $veic = $nome -like 'Vehicle*'
-        $nomeOk = ($nome -eq 'Sensitivity') -or ($MnkCampos -contains $nome) -or ($nome -in 'VehicleToggle', 'VehicleSwitch', 'Vehicle.Free') -or
+        $menu = $nome -in 'MenuToggle', 'MenuStep'
+        $nomeOk = ($nome -eq 'Sensitivity') -or ($MnkCampos -contains $nome) -or ($nome -in 'VehicleToggle', 'VehicleSwitch', 'Vehicle.Free') -or $menu -or
                   ($nome -like 'Vehicle.*' -and $MnkCampos -contains $nome.Substring(8))
         if (-not $nomeOk) { $r.Ok = $false; $r.Erro = "linha ${n}: nome desconhecido '$nome'"; break }
         if ($veic -and -not $temVeiculo) { $r.Ok = $false; $r.Erro = "linha ${n}: '$nome' é do modo veículo, que esta versão do jogo não conhece"; break }
+        if ($menu -and -not $temMenu) { $r.Ok = $false; $r.Erro = "linha ${n}: '$nome' é do modo menu, que esta versão do jogo não conhece"; break }
+        if ($nome -eq 'MenuStep') {
+            $dv = 0.0; if (-not [double]::TryParse($val, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$dv) -or $dv -lt 8 -or $dv -gt 400) { $r.Ok = $false; $r.Erro = "linha ${n}: MenuStep precisa ser um número de 8 a 400 (com ponto)"; break }
+            continue
+        }
         if ($nome -eq 'Sensitivity') {
             $d = 0.0; if (-not [double]::TryParse($val, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or $d -le 0) { $r.Ok = $false; $r.Erro = "linha ${n}: Sensitivity precisa ser um número maior que zero (com ponto)"; break }
             continue
@@ -648,12 +789,13 @@ function Test-ArquivoTeclas([string]$ini, [bool]$temVeiculo) {
         if ($v['vehicletoggle']) { $c += "; $($v['vehicletoggle']) entra/sai e troca o modo" }; if ($v['vehicleswitch']) { $c += "; $($v['vehicleswitch']) corrige o modo" }
         $r.Carro = $c + '.'
     }
+    if ($r.Ok -and $v['menutoggle']) { $r.Menu = "Menus: $($v['menutoggle']) liga/desliga o mouse nos menus." }
     [pscustomobject]$r
 }
 
 # Devolve '' se gravou, senão o motivo.
 function Set-SensMnk([double]$v) {
-    if (-not $L.MnkIni -or -not (Test-Path -LiteralPath $L.MnkIni)) { return 'não achei o arquivo de teclas' }
+    $ini = Get-MnkIniPara $L.ExeUnico; if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { return 'não achei o arquivo de teclas' }
     # só o jogo da pessoa lê o arquivo de teclas (as medições não usam mouse e teclado): recusa só quando é ela jogando
     # (trinco "usuario jogando…", que o launcher e os jogar-*.ps1 gravam)
     $tr = if ($L.Trinco) { Get-Content -LiteralPath $L.Trinco -Raw -ErrorAction SilentlyContinue } else { '' }
@@ -661,15 +803,15 @@ function Set-SensMnk([double]$v) {
     $v = [Math]::Min($SensMax, [Math]::Max($SensMin, [Math]::Round($v / $SensPasso) * $SensPasso))
     $txtV = $v.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
     try {
-        $b = [IO.File]::ReadAllBytes($L.MnkIni)
+        $b = [IO.File]::ReadAllBytes($ini)
         $bom = $b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF
         $t = (New-Object Text.UTF8Encoding($false, $true)).GetString($b, $(if ($bom) { 3 } else { 0 }), $b.Length - $(if ($bom) { 3 } else { 0 }))
         $nl = if ($t.Contains("`r`n")) { "`r`n" } else { "`n" }
         $novo = if ([regex]::IsMatch($t, $RegexSens)) { [regex]::Replace($t, $RegexSens, { param($m) $m.Groups[1].Value + $txtV }, 'None') }
                 else { $t.TrimEnd("`r", "`n") + "$nl${nl}Sensitivity = $txtV$nl" }
         if ($novo -ceq $t) { return '' }
-        $bak = "$($L.MnkIni).bak"; if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $L.MnkIni -Destination $bak }
-        [IO.File]::WriteAllText($L.MnkIni, $novo, (New-Object Text.UTF8Encoding($bom)))
+        $bak = "$ini.bak"; if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $ini -Destination $bak }
+        [IO.File]::WriteAllText($ini, $novo, (New-Object Text.UTF8Encoding($bom)))
         ''
     } catch { "não consegui gravar: $($_.Exception.Message)" }
 }
@@ -783,6 +925,29 @@ function Format-Simulacao($r) {
             $linhas += "  Confere: SHA-256 fixo$(if ($pac.Id -eq 'streamline') {' do zip e'}) de cada DLL + assinatura Authenticode de '$($pac.Assinante)'; se falhar, o script apaga a pasta bin$(if ($L.Tipo -eq 'local') {' e o launcher apaga o zip baixado'}) e mostra o erro."
         }
         $linhas += 'Rede:     nenhuma nesta simulação; o download só acontece pelo botão, depois do aceite.'
+        return $linhas -join "`r`n"
+    }
+    if ($o.Modo -eq 'atualizar') {
+        if ($L.Tipo -eq 'local') {
+            $exeV = if ($L.ExeUnico) { $L.ExeUnico } else { $L.ExeJogavel }; $shaV = Get-ShaExe $exeV; $u = (Read-Preparado).ultimo
+            $linhas += "Local:    não há kit para atualizar; a linha do topo mostra a versão do jogo: $(if ($L.ExeUnico) {$L.NomeUnico} else {$L.NomeJogavel}) ($(if ($shaV) {$shaV.Substring(0, 16)}))"
+            $linhas += "Última:   $(if ($u) {"$($u.exe) ($([string]$u.sha -replace '^(.{16}).*$', '$1')…, $($u.quando))"} else {'nenhuma abertura registrada'})"
+            $linhas += "Mudou:    $(if (Test-ExeMudouDesdeUltima -SoLer) {'SIM: aviso "mudou desde a última abertura: prepare de novo"'} else {'não'})   (a janela grava a abertura em $ArqPreparado; esta simulação não grava)"
+            return $linhas -join "`r`n"
+        }
+        if (-not $L.TemAtualizar) { $linhas += 'Atualizar: este kit ainda não se atualiza pelo launcher (chega no kit 21).'; return $linhas -join "`r`n" }
+        if ($env:LAUNCHER_ATUALIZAR_FINGIDO) { $script:AtuInfo = $env:LAUNCHER_ATUALIZAR_FINGIDO | ConvertFrom-Json }
+        else { $s = @(); try { $s = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Atualizar verificar 2>$null } catch {}; $script:AtuInfo = Read-LinhaJson $s }
+        Set-DecisaoAtualizacao
+        $linhas += "Verificar: powershell -File '$($L.Worker)' -Atualizar verificar   (na janela: em segundo plano, teto de $TetoVerificar s)"
+        $linhas += "Resposta: $(if ($script:AtuInfo) {$script:AtuInfo | ConvertTo-Json -Compress} else {'(nenhuma)'})"
+        $linhas += "Estado:   $(Get-TextoAtualizacao)"
+        $linhas += switch ($script:AtuEstado) {
+            'atualizar'  { "Faria:    powershell -File '$($L.Worker)' -Atualizar aplicar (oculto; o botão JOGAR fica travado). Pelo resultado: aplicada = reabre pelo $(Join-Path $L.Raiz 'launcher.cmd') e fecha esta janela (a nova mostra 'atualizado agora de N para M'); adiada / pelo_agente = mostra a frase do kit e segue normal; recusada = mostra o motivo." }
+            'aviso'      { 'Faria:    nada agora (não corta a medição); mostra a frase do kit e segue normal.' }
+            'atualizado' { 'Faria:    nada.' }
+            default      { 'Faria:    nada; mostra o motivo, discreto, e segue com a versão atual.' }
+        }
         return $linhas -join "`r`n"
     }
     if ($o.Modo -eq 'preparar') {
@@ -1069,6 +1234,9 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $script:NaJanela = $true   # daqui em diante o -JogarOpcoes do kit roda em segundo plano
 Request-OpcoesKit
+if ($L.Tipo -eq 'kit') { $script:AtuAgora = Read-AtualizadoAgora }   # reaberta depois de um "aplicada"?
+Request-Atualizacao; Start-AplicarAtualizacao   # kit 21: procura atualização ao abrir (em segundo plano)
+$script:ExeMudou = Test-ExeMudouDesdeUltima      # PC local: o exe mudou desde a última abertura?
 $cinza = [System.Drawing.Color]::FromArgb(110, 110, 110)
 $f = New-Object System.Windows.Forms.Form
 $f.Text = 'GTA VI — victory'; $f.Font = New-Object System.Drawing.Font('Segoe UI', 10); $f.AutoScaleMode = 'Dpi'
@@ -1083,8 +1251,16 @@ function New-Dica($pai, $x, $y, $w, $h = 20) { $d = New-Ctl Label $pai $x $y $w 
 $tit = New-Ctl Label $f 16 8 560 34 'GTA VI — victory'; $tit.Font = New-Object System.Drawing.Font('Segoe UI', 16, [System.Drawing.FontStyle]::Bold)
 $lPlaca = New-Ctl Label $f 16 44 570 40 ''; $lPlaca.ForeColor = $cinza
 $s0 = Get-Suporte
-$lPlaca.Text = if ($L.Tipo -eq 'kit') { "Placa de vídeo: $($script:Placa.Nome)`r`nKit de testes do projeto$(if ($L.Versao) {", versão $($L.Versao)"})" }
-               else { "Placa de vídeo: $($script:Placa.Nome)`r`nDLSS: $(if ($s0.Dlss) {'disponível'} else {'não — ' + $s0.DlssPorque})  ·  Geração de quadros: $(if ($s0.Fg) {$s0.FgTipo} else {'não — ' + $s0.FgPorque})" }
+# Linha do topo: no kit, a versão e o estado da atualização; no PC local, a versão do jogo (exe único) e o suporte.
+function Update-LinhaTopo {
+    $lPlaca.AutoEllipsis = $true
+    if ($L.Tipo -eq 'kit') { $lPlaca.Text = "Placa de vídeo: $($script:Placa.Nome)`r`n$(Get-TextoAtualizacao)"; if ($tt) { $tt.SetToolTip($lPlaca, $lPlaca.Text) }; return }
+    $exeV = if ($L.ExeUnico) { $L.ExeUnico } else { $L.ExeJogavel }; $nomeV = if ($L.ExeUnico) { $L.NomeUnico } else { $L.NomeJogavel }
+    $shaV = Get-ShaExe $exeV
+    $lPlaca.Text = "Placa de vídeo: $($script:Placa.Nome)  ·  Versão do jogo: $nomeV$(if ($shaV) {" ($($shaV.Substring(0, 8)))"})`r`n" +   # o "mudou desde a última abertura" fica na linha do Preparar
+                   "DLSS: $(if ($s0.Dlss) {'disponível'} else {'não — ' + $s0.DlssPorque})  ·  Geração de quadros: $(if ($s0.Fg) {$s0.FgTipo} else {'não — ' + $s0.FgPorque})"
+}
+Update-LinhaTopo
 
 $tabs = New-Ctl TabControl $f 10 88 580 584 $null
 $tJ = New-Object System.Windows.Forms.TabPage 'Jogar'; $tA = New-Object System.Windows.Forms.TabPage 'Entrar na fila de testes'; $tM = New-Object System.Windows.Forms.TabPage 'Multiplayer'
@@ -1120,7 +1296,7 @@ $tbSens.Minimum = [int][Math]::Round($SensMin / $SensPasso); $tbSens.Maximum = [
 $lSensV = New-Ctl Label $gC 304 79 44 20 ''; $lSensV.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
 $bTec = New-Ctl Button $gC 350 75 92 26 'Editar teclas'; $bTec.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
 $bSensP = New-Ctl Button $gC 444 75 112 26 'Restaurar padrão'; $bSensP.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
-$dSens = New-Dica $gC 12 104 540
+$dSens = New-Dica $gC 12 104 540; $dSens.AutoEllipsis = $true   # texto longo (carro + menus): corta e mostra inteiro na dica do mouse
 $dPerfil = New-Dica $gC 12 124 540
 $gI = New-Ctl GroupBox $painel 4 190 562 144 'Imagem'
 $rPr = New-Ctl RadioButton $gI 12 22 270 24 'Escala própria 2/3 (recomendado)'
@@ -1299,16 +1475,18 @@ function Update-Janela($quem) {
             if ($null -ne $sv) { $script:SensCarregando = $true; $tbSens.Value = [Math]::Min($tbSens.Maximum, [Math]::Max($tbSens.Minimum, [int][Math]::Round($sv / $SensPasso))); $script:SensCarregando = $false
                                  $lSensV.Text = $sv.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture) }
             # validação do arquivo para o exe que vai rodar: um nome/tecla desconhecido desliga o mouse e teclado no jogo
-            $tv = if ($mf) { $null } else { Test-ArquivoTeclas $L.MnkIni (Test-ExeVeiculo (Get-Chamada $r.Opcoes).Exe) }
+            $exeMnk = (Get-Chamada $r.Opcoes).Exe
+            $tv = if ($mf) { $null } else { Test-ArquivoTeclas (Get-MnkIniPara $exeMnk) (Test-ExeTexto $exeMnk 'VehicleToggle') (Test-ExeTexto $exeMnk 'MenuToggle') }
             if ($tv -and -not $tv.Ok) {
                 $dSens.Text = "Atenção: o jogo recusaria o arquivo de teclas ($($tv.Erro)) e o mouse e teclado ficaria desligado. Corrija em Editar teclas."
                 $dSens.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
             } elseif (-not $script:SensMsg) {
                 $dSens.ForeColor = $cinza
                 $dSens.Text = if ($mf) { '' } elseif ($null -eq $sv) { 'Não achei a linha Sensitivity no arquivo de teclas: mover o controle acrescenta.' }
-                              elseif ($tv.Carro) { "$($tv.Carro) Vale ao abrir o jogo." }
+                              elseif ($tv.Carro -or $tv.Menu) { (@($tv.Carro, $tv.Menu) | Where-Object { $_ }) -join ' ' }
                               else { "Padrão $($SensPadrao.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)). Maior = gira mais rápido. Vale na próxima vez que abrir o jogo." }
             }
+            if ($tt) { $tt.SetToolTip($dSens, $dSens.Text) }
         }
         $ehDlss = $r.Opcoes.Upscaling -in 'quality','balanced','performance'
         $cFG.Enabled = $s.Fg -and $ehDlss
@@ -1360,6 +1538,8 @@ function Update-Janela($quem) {
             'componentes' { $bJ.Text = 'VOLTAR PARA JOGAR'; $bJ.Enabled = $true }
             default       { $bJ.Text = 'JOGAR'; $bJ.Enabled = $true }
         }
+        if ($script:AtuEstado -in 'atualizar', 'atualizando', 'reabrindo') { $bJ.Text = 'ATUALIZANDO...'; $bJ.Enabled = $false }   # não abre nada com o kit trocando arquivos
+        Update-LinhaTopo
         $bJ.BackColor = if ($bJ.Enabled) { [System.Drawing.Color]::FromArgb(30, 140, 60) } else { [System.Drawing.Color]::FromArgb(150, 150, 150) }
         $lRes.Text = Get-Resumo $r
     } finally { $script:ocupado = $false }
@@ -1393,7 +1573,7 @@ $tbSens.Add_ValueChanged({
     $lSensV.Text = ($tbSens.Value * $SensPasso).ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
     $script:SensMexendo = $true; $relSens.Stop(); $relSens.Start()
 })
-$bTec.Add_Click({ if ($L.MnkIni -and (Test-Path -LiteralPath $L.MnkIni)) { $script:ProcNotepad = Start-Process notepad.exe -ArgumentList "`"$($L.MnkIni)`"" -PassThru } })
+$bTec.Add_Click({ $ini = Get-MnkIniPara $L.ExeUnico; if ($ini -and (Test-Path -LiteralPath $ini)) { $script:ProcNotepad = Start-Process notepad.exe -ArgumentList "`"$ini`"" -PassThru } })
 $bSensP.Add_Click({ $tbSens.Value = [int][Math]::Round($SensPadrao / $SensPasso) })
 $tabs.Add_SelectedIndexChanged({ $lSt.Text = ''; if ((Get-ModoAba) -eq 'componentes' -and -not $script:Baixando) { $script:PacCache = $null }
     if ((Get-ModoAba) -eq 'jogar') { Request-OpcoesKit }   # ao abrir a aba (não em loop); a resposta chega pelo relógio
@@ -1401,6 +1581,10 @@ $tabs.Add_SelectedIndexChanged({ $lSt.Text = ''; if ((Get-ModoAba) -eq 'componen
 $relogio = New-Object System.Windows.Forms.Timer; $relogio.Interval = 4000
 $script:ProcAbrir = $null; $script:Baixando = $null; $script:PacCache = $null
 $relogio.Add_Tick({
+    if (Receive-Atualizacao) {   # verificar/aplicar da atualização do kit terminou
+        if ($script:AtuEstado -eq 'reabrindo') { $relogio.Stop(); Restart-Launcher; $f.Close(); return }
+        Update-Janela $null; return
+    }
     if (Receive-OpcoesKit) {   # chegou a resposta do -JogarOpcoes
         Use-PadraoKit; Update-Janela $null; return
     }

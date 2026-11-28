@@ -1633,6 +1633,51 @@ static BY_ORIGIN: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 fn count_origin(what: usize, block: usize, n: u64) {
     let gpu = GPU_MAPPED.any(block, block + 1);
     BY_ORIGIN[what * 2 + usize::from(!gpu)].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    if what != 1 {
+        count_class(usize::from(what == 2), block, n);
+    }
+}
+
+/// Diagnostics: faults opened (row 0) and blocks protected at the copy's
+/// view (row 1) by the class of the reservation the block lies in
+/// ([`CLASSES`]), and faults by the reservation's length ([`LENGTHS`]).
+#[cfg(feature = "diagnostics")]
+static BY_CLASS: [[std::sync::atomic::AtomicU64; 7]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 7] }; 2];
+#[cfg(feature = "diagnostics")]
+static BY_LENGTH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// 0x2404 (write-combined), 0x2004 (cached, not coherent), 0x22004
+/// (coherent), 0x42404 (the fence page), others the GPU reaches (0x2000),
+/// memory the GPU does not reach, not in a known reservation.
+#[cfg(feature = "diagnostics")]
+const CLASSES: [&str; 7] = ["0x2404", "0x2004", "0x22004", "0x42404", "other GPU", "not GPU", "unknown"];
+#[cfg(feature = "diagnostics")]
+const LENGTHS: [&str; 4] = ["<16 MB", "<256 MB", "<1 GB", ">=1 GB"];
+
+#[cfg(feature = "diagnostics")]
+fn count_class(row: usize, block: usize, n: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let found = crate::wcback::reservation_of(block * BLOCK);
+    let class = match found.map(|(p, _)| p) {
+        Some(0x2404) => 0,
+        Some(0x2004) => 1,
+        Some(0x22004) => 2,
+        Some(0x42404) => 3,
+        Some(p) if p & 0x2000 != 0 => 4,
+        Some(_) => 5,
+        None => 6,
+    };
+    BY_CLASS[row][class].fetch_add(n, Relaxed);
+    if row == 0
+        && let Some((_, len)) = found
+    {
+        let bucket = match len {
+            l if l < 16 << 20 => 0,
+            l if l < 256 << 20 => 1,
+            l if l < 1 << 30 => 2,
+            _ => 3,
+        };
+        BY_LENGTH[bucket].fetch_add(n, Relaxed);
+    }
 }
 
 /// The GPU's page-mapping copy showed pages at `[at, at + len)` (`mapped`),
@@ -1655,7 +1700,16 @@ pub(crate) fn port_guard_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let n: Vec<f64> = BY_ORIGIN.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+        let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+        let classes = |row: usize| -> String {
+            CLASSES.iter().zip(&BY_CLASS[row]).map(|(name, c)| format!("{name} {:.1}", take(c))).collect::<Vec<_>>().join(", ")
+        };
+        let (faults, protected) = (classes(0), classes(1));
+        let lengths = LENGTHS.iter().zip(&BY_LENGTH).map(|(name, c)| format!("{name} {:.1}", take(c))).collect::<Vec<_>>().join(", ");
         if n.iter().any(|&v| v > 0.0) {
+            tracing::info!(
+                "guards by the reservation's class per frame: faults opened ({faults}); blocks protected at the copy's view ({protected}); faults by the reservation's length ({lengths})"
+            );
             tracing::info!(
                 "guards by the view's origin per frame (GPU page-mapping copies / the others): faults opened {:.1} / {:.1},                  other views protected with a page {:.1} / {:.1}, blocks protected at the copy's view {:.1} / {:.1}",
                 n[0], n[1], n[2], n[3], n[4], n[5]

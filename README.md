@@ -73,9 +73,11 @@ cena que importa e é o foco atual:
 | base com as correções de imagem (a que jogamos), uma rodada | 70,5 ms | 158 ms | ~14 |
 | base atual com `VICTORY_GPU_RO_SKIP=1`, três rodadas | 54–55,5 ms | 79–95 ms | ~18 |
 
-A rota andando não se repete bem entre rodadas, então só contamos rodadas com a
-mesma carga (±10 % de desenhos por quadro). Uma medição com o personagem parado
-no mesmo ponto, que se repete melhor, está em andamento.
+**Leia essa tabela com cuidado:** a primeira linha é uma rodada só e pode ter
+sido medida com o cache de shaders frio. Com o personagem parado no mesmo ponto
+e o cache quente, as duas builds empatam (55,6 contra 53,6 ms, uma rodada cada).
+A comparação andando, alternada e com cache quente, está sendo refeita; até lá
+não afirmamos ganho na cidade.
 
 Na cidade a placa fica parada cerca de um terço do quadro esperando o
 processador. Uma única thread, a que prepara os envios para a placa, trabalha

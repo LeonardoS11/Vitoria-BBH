@@ -156,6 +156,22 @@ Mouse e teclado: `VICTORY_MNK_BINDINGS=<arquivo de teclas>`. O mouse gira a
 câmera; `F` entra no carro e troca para as teclas de veículo (`W`/`S` aceleram e
 freiam); as teclas e a velocidade da câmera ficam num arquivo `.ini` comentado.
 
+## Multiplayer (experimental, desligado por padrão)
+
+Compilado com `--features mp`, o victory pode mostrar outro jogador no seu jogo:
+com `VICTORY_MP=<arquivo .cfg>` ele lê a posição do seu personagem, envia o seu
+nome e essa posição a um servidor de retransmissão (relay) indicado no arquivo,
+e mostra o outro jogador movendo um NPC perto de você. Sem a variável nada disso
+roda e nenhuma conexão é aberta. O servidor é o `g6mp-relay`
+(`crates/g6mp-relay`): um programa UDP pequeno, sem estado de jogo, que você
+roda no seu próprio servidor com `G6MP_SECRET` definido.
+
+Ainda é um protótipo: o outro jogador aparece como um NPC qualquer, sem
+animação própria. Para mover esse NPC no momento certo do quadro, o cliente
+troca 14 bytes do código do jogo em memória, só depois de conferir que os bytes
+originais são os esperados, e desfaz a troca ao sair; o motivo está comentado
+em `crates/g6mp-client/src/ghost.rs`.
+
 ## Como compilar e rodar
 
 Windows 10/11 x64, processador com AVX2, placa Direct3D 12 com shader model 6.6

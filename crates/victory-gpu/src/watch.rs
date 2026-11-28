@@ -1616,8 +1616,52 @@ fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Diagnostics: the blocks the GPU's page-mapping copies show
+/// (`CopyPageMappings` destinations; on the console those change only the
+/// GPU's page tables), to count the guards' work by where a view came from.
+#[cfg(feature = "diagnostics")]
+static GPU_MAPPED: Bits = Bits::new();
+
+/// Diagnostics, per frame line: faults opened, other views protected with a
+/// page's ([`protect_alias`]) and blocks protected at the copy's own view
+/// ([`protect_here`]), each of blocks the GPU's page-mapping copies show and
+/// of the others.
+#[cfg(feature = "diagnostics")]
+static BY_ORIGIN: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn count_origin(what: usize, block: usize, n: u64) {
+    let gpu = GPU_MAPPED.any(block, block + 1);
+    BY_ORIGIN[what * 2 + usize::from(!gpu)].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The GPU's page-mapping copy showed pages at `[at, at + len)` (`mapped`),
+/// or took them away there (diagnostics: counted by origin).
+pub(crate) fn page_mapping_copied(at: u64, len: u64, mapped: bool) {
+    #[cfg(feature = "diagnostics")]
+    for block in (at as usize / BLOCK)..(at as usize + len as usize).div_ceil(BLOCK) {
+        if mapped {
+            GPU_MAPPED.set(block);
+        } else {
+            GPU_MAPPED.clear(block);
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, len, mapped);
+}
+
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let n: Vec<f64> = BY_ORIGIN.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+        if n.iter().any(|&v| v > 0.0) {
+            tracing::info!(
+                "guards by the view's origin per frame (GPU page-mapping copies / the others): faults opened {:.1} / {:.1},                  other views protected with a page {:.1} / {:.1}, blocks protected at the copy's view {:.1} / {:.1}",
+                n[0], n[1], n[2], n[3], n[4], n[5]
+            );
+        }
+    }
     let n: Vec<f64> = PORT6.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
     if !port_guard() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -1952,6 +1996,8 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         let opened = open(&g, at, at + 1);
         if opened != 0 {
             g.opened(block);
+            #[cfg(feature = "diagnostics")]
+            count_origin(0, block, 1);
         }
         return (opened, waited);
     }
@@ -1985,6 +2031,8 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         if opened != 0 {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
+            #[cfg(feature = "diagnostics")]
+            count_origin(0, block, 1);
         }
         drop(_claims);
         if opened != 0 {
@@ -3095,6 +3143,8 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        #[cfg(feature = "diagnostics")]
+        count_origin(1, block, 1);
         return true;
     }
     if done {
@@ -3109,6 +3159,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    #[cfg(feature = "diagnostics")]
+    for block in from..to {
+        count_origin(2, block, 1);
+    }
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]

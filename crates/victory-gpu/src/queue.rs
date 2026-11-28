@@ -1262,6 +1262,10 @@ extern "system" fn copy_page_mappings(
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
             stat.range(r.kind, r.count);
+            #[cfg(windows)]
+            if matches!(r.kind, 0..=2) {
+                crate::watch::page_mapping_copied(at, len, r.kind != 2);
+            }
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {

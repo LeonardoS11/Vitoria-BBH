@@ -70,12 +70,12 @@ cena que importa e é o foco atual:
 
 | Build | Mediana | Pior quadro | fps |
 |---|---|---|---|
-| base com as correções de imagem (a que jogamos) | 70,5 ms | 158 ms | ~14 |
-| + `VICTORY_GPU_RO_SKIP=1` | 67,2 ms | 257 ms | ~15 |
-| + lote de CPU em teste (uma rodada) | 55,5 ms | 95 ms | ~18 |
+| base com as correções de imagem (a que jogamos), uma rodada | 70,5 ms | 158 ms | ~14 |
+| base atual com `VICTORY_GPU_RO_SKIP=1`, três rodadas | 54–55,5 ms | 79–95 ms | ~18 |
 
-A cidade varia bastante de uma rodada para outra; a última linha ainda precisa
-de repetição.
+A rota andando não se repete bem entre rodadas, então só contamos rodadas com a
+mesma carga (±10 % de desenhos por quadro). Uma medição com o personagem parado
+no mesmo ponto, que se repete melhor, está em andamento.
 
 Na cidade a placa fica parada cerca de um terço do quadro esperando o
 processador. Uma única thread, a que prepara os envios para a placa, trabalha

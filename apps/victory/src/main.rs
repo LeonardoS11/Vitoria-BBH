@@ -250,6 +250,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            // Before the host device and the title's modules take low addresses.
+            #[cfg(windows)]
+            if execute {
+                victory_hle::modules::xmem::hold_low_room();
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

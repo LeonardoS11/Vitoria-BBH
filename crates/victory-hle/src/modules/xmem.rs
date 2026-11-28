@@ -84,6 +84,59 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Room below 4 GiB held from the start of a run for the title's 32-bit
+/// heap (`VICTORY_LOW_HOLD`, on; `=0` off; `VICTORY_LOW_HOLD_MB`, 256): its
+/// first 32-bit reservation big enough is made there. Grand Theft Auto VI asks
+/// for 185 MB below 4 GiB about a second in; on pc-pedro (RTX 2080 SUPER) the
+/// host refused it twice in a row ("XMemVirtualAlloc refused size=193986560
+/// kind=0x42000 flags=0x7", os error 8) and the title stopped on its
+/// assertion (0x80000003 at +0x19f4f58); the next start, 8 s later, got it.
+/// What the driver and other modules mapped low by then is left to chance.
+static LOW_HOLD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Holds [`LOW_HOLD`]'s room: called at the start of a run, before the host
+/// device and the title's modules are made.
+pub fn hold_low_room() {
+    if std::env::var_os("VICTORY_LOW_HOLD").is_some_and(|v| v == "0") {
+        return;
+    }
+    let mb = std::env::var("VICTORY_LOW_HOLD_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
+    let size = mb.max(1) * MIB;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: (64 * MIB) as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a plain reservation; the parameter points at `requirements`.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1)
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no room held below 4 GiB for the title's 32-bit heap (VICTORY_LOW_HOLD)");
+        return;
+    }
+    *LOW_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, size));
+    tracing::info!(at = format_args!("{at:p}"), mb, "room held below 4 GiB for the title's 32-bit heap (VICTORY_LOW_HOLD)");
+}
+
+/// For a 32-bit reservation of `size` bytes at an address of our choice:
+/// releases [`LOW_HOLD`]'s room, if it is held and big enough, and gives
+/// its place.
+fn take_low_room(size: usize) -> Option<(usize, usize)> {
+    let mut hold = LOW_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, held) = (*hold)?;
+    if size > held {
+        return None;
+    }
+    *hold = None;
+    // SAFETY: our own reservation, nothing in it.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    Some((at, held))
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,7 +144,14 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    let (lowest, highest) = address_range(flags);
+    let (mut lowest, mut highest) = address_range(flags);
+    // The title's 32-bit heap goes where room was held for it.
+    if base.is_null() && flags & ADDRESS_32BIT != 0 && kind & MEM_COMMIT == 0
+        && let Some((at, held)) = take_low_room(size)
+    {
+        tracing::info!(size, at = format_args!("{at:#x}"), "a 32-bit reservation made in the room held for it");
+        (lowest, highest) = (at, at + held - 1);
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,

@@ -11000,7 +11000,25 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// `VICTORY_SWAP_BUFFERS` (2 to 4) as read: 2 when unset or not a number.
+fn swap_buffers_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| n.clamp(2, 4))
+}
+
+/// The swap chain's back buffers (`VICTORY_SWAP_BUFFERS`, 2 to 4; 2 by
+/// default, as before). With three a frame can be prepared, drawn and shown
+/// at once when presents are sent ahead (`late_free_present`), without
+/// waiting for a back buffer to come back (trustno1 #1193 686a0fd).
+pub(crate) fn swap_buffers() -> u32 {
+    static BUFFERS: OnceLock<u32> = OnceLock::new();
+    *BUFFERS.get_or_init(|| {
+        let buffers = swap_buffers_from(std::env::var("VICTORY_SWAP_BUFFERS").ok().as_deref());
+        if buffers != 2 {
+            tracing::info!(buffers, "swap chain back buffers (VICTORY_SWAP_BUFFERS)");
+        }
+        buffers
+    })
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -11558,7 +11576,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(swap_buffers(), width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -11844,7 +11862,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: swap_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -11958,6 +11976,23 @@ fn title_window() -> Option<HWND> {
         );
     }
     picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod swap_buffers_tests {
+    use super::swap_buffers_from;
+
+    #[test]
+    fn two_by_default_and_held_to_the_range() {
+        assert_eq!(swap_buffers_from(None), 2);
+        assert_eq!(swap_buffers_from(Some("")), 2);
+        assert_eq!(swap_buffers_from(Some("invalid")), 2);
+        assert_eq!(swap_buffers_from(Some("2")), 2);
+        assert_eq!(swap_buffers_from(Some(" 3 ")), 3);
+        assert_eq!(swap_buffers_from(Some("4")), 4);
+        assert_eq!(swap_buffers_from(Some("1")), 2);
+        assert_eq!(swap_buffers_from(Some("8")), 4);
+    }
 }
 
 #[cfg(test)]

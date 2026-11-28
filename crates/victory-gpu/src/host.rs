@@ -1445,7 +1445,8 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its allocator, and when that was made ([`renew_allocator`]).
+    allocator: Mutex<(ID3D12CommandAllocator, std::time::Instant)>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1465,7 +1466,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: Mutex<Option<Prelude>>,
+    prelude: Mutex<Option<AgedPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1544,6 +1545,73 @@ pub(crate) type ScratchViews = (std::sync::Arc<crate::descriptor::host::scratch_
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A host list's [`Prelude`], and when its allocator was made
+/// ([`renew_allocator`]).
+type AgedPrelude = (Prelude, std::time::Instant);
+
+/// Whether a host list's command allocator, or its prelude's, that has lived
+/// [`ALLOCATOR_RENEW_AGE`] is put aside for a new one when it is next reset
+/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default). An allocator keeps the
+/// memory of the largest recording it ever held, and its reset gives none of
+/// it back: a list that once recorded a heavy frame holds that much for the
+/// rest of the run. A new one starts small and grows to what the list now
+/// records.
+fn allocator_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(secs = ALLOCATOR_RENEW_AGE.as_secs(), "host command allocators renewed at their reset once this old (VICTORY_ALLOCATOR_TRIM=1)");
+        }
+        on
+    })
+}
+
+/// How long an allocator lives before [`allocator_trim`] renews it.
+const ALLOCATOR_RENEW_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Allocators renewed ([`renew_allocator`]) since the last frame line.
+static ALLOCATORS_RENEWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With [`allocator_trim`]: `allocator`, made at `made`, is replaced by a new
+/// one if it has lived [`ALLOCATOR_RENEW_AGE`], and goes to [`retire`]. Only
+/// on an allocator nothing running uses, just before its reset; the list
+/// reset next names the new one.
+fn renew_allocator(allocator: &mut ID3D12CommandAllocator, made: &mut std::time::Instant) {
+    if !allocator_trim() || made.elapsed() < ALLOCATOR_RENEW_AGE {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    // SAFETY: plain object creation.
+    match unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) } {
+        Ok(new) => {
+            retire(std::mem::replace(allocator, new));
+            *made = std::time::Instant::now();
+            ALLOCATORS_RENEWED.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            // Kept, and tried again at its next reset.
+            static TOLD: AtomicU32 = AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(error = %e, "no new command allocator in place of an old one (VICTORY_ALLOCATOR_TRIM): the old one is kept");
+            }
+        }
+    }
+}
+
+/// [`ALLOCATORS_RENEWED`] for the frame-rate line.
+fn allocator_trim_line(frames: f64) {
+    let renewed = ALLOCATORS_RENEWED.swap(0, Ordering::Relaxed);
+    if renewed > 0 {
+        tracing::info!(
+            "command allocators 30 s or older renewed per frame (VICTORY_ALLOCATOR_TRIM=1): {:.2}",
+            renewed as f64 / frames
+        );
+    }
+}
+
 /// Preludes no list holds (`VICTORY_PRELUDE_POOL=1`; trustno1 64d4931). Each
 /// host list kept its own from its first submission that needed one until
 /// the list went: 1,140 alive in a 25-minute run beside 1,526 lists, each
@@ -1551,7 +1619,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// PC's memory (~3.3 GB). A prelude is used only while its list's
 /// submission runs, so with the switch a list takes one then and gives it
 /// back at its reset, when every submission of it has run.
-static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+static PRELUDES: Mutex<Vec<AgedPrelude>> = Mutex::new(Vec::new());
 
 /// The most preludes [`PRELUDES`] keeps.
 const PRELUDES_KEPT: usize = 256;
@@ -5233,7 +5301,7 @@ impl Host {
             )?;
             let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude();
+                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude().map(|p| (p, std::time::Instant::now()));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -5259,7 +5327,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, std::time::Instant::now())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -7726,12 +7794,11 @@ impl HostList {
         }
         self.give_prelude();
         self.forget_recording();
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, made) = &mut *allocator;
+        renew_allocator(allocator, made);
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        let reset = unsafe { allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None)) };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -8177,11 +8244,13 @@ impl HostList {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()).map(|p| (p, std::time::Instant::now())));
         }
-        let Some((allocator, list)) = held.as_ref() else {
+        let Some(((allocator, list), made)) = held.as_mut() else {
             fail(format_args!("no host list for a state prelude"));
         };
+        renew_allocator(allocator, made);
+        let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -10855,6 +10924,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             batch_keep_line(frames);
+            allocator_trim_line(frames);
             #[cfg(feature = "diagnostics")]
             liststamps::line(frames);
             #[cfg(feature = "diagnostics")]

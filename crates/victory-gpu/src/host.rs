@@ -241,6 +241,21 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// `VICTORY_UPLOAD_RESIDENT_SKIP=1` (off by default): upload buffers are
+/// made resident as they are made, not made `NOT_RESIDENT` and then
+/// `MakeResident` (CHECK6960 fffe728). What lists read in system memory is
+/// not the new card memory whose mapping [`wait_resident`] waits for.
+fn upload_resident_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_UPLOAD_RESIDENT_SKIP").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("upload buffers made resident at creation (VICTORY_UPLOAD_RESIDENT_SKIP=1)");
+        }
+        on
+    })
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -5837,6 +5852,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // (The same copy's buffers are not bound again: CHECK6960 c51df9f.)
+                    let mut bound: Option<(u64, u64)> = None;
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -5847,8 +5864,12 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let bufs = (shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
+                        if bound != Some(bufs) {
+                            list.SetComputeRootShaderResourceView(1, bufs.0);
+                            list.SetComputeRootUnorderedAccessView(2, bufs.1);
+                            bound = Some(bufs);
+                        }
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -5896,18 +5917,21 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        // (Kept from copy to copy: CHECK6960 c51df9f.)
+        let (mut sorted, mut spans): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
         for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
+            sorted.clear();
+            sorted.extend_from_slice(ranges);
             sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
+            spans.clear();
+            for &(from, to) in &sorted {
                 match spans.last_mut() {
                     Some(last) if from <= last.1 => last.1 = last.1.max(to),
                     _ => spans.push((from, to)),
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            for &(from, to) in &spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -5968,12 +5992,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut bound: Option<(u64, u64)> = None;
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let bufs = (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
+                        if bound != Some(bufs) {
+                            list.SetComputeRootShaderResourceView(1, bufs.0);
+                            list.SetComputeRootUnorderedAccessView(2, bufs.1);
+                            bound = Some(bufs);
+                        }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
@@ -10960,12 +10989,13 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let skip = upload_resident_skip();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if skip { D3D12_HEAP_FLAG_NONE } else { not_resident() },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -10973,7 +11003,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if !skip {
+                        resident(&self.device, b)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };

@@ -1716,6 +1716,8 @@ pub(crate) fn page_mapping_copied(at: u64, len: u64, mapped: bool) {
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
+    lock_line(frames);
+    #[cfg(feature = "diagnostics")]
     {
         let n: Vec<f64> = BY_ORIGIN.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
         let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
@@ -2629,19 +2631,57 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 
 /// The guards, alone.
 fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    LOCK_STAT[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(g) = GUARDS.try_write() {
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    {
+        LOCK_STAT[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LOCK_STAT[5].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    g
+}
+
+/// Diagnostics: the guards' lock per frame line: taken shared, of them
+/// contended, ns waited; taken alone, contended, ns waited.
+#[cfg(feature = "diagnostics")]
+static LOCK_STAT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// With the frame line (diagnostics): how much the guards' one lock is
+/// fought over, shared and alone.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn lock_line(frames: f64) {
+    let n: Vec<f64> = LOCK_STAT.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if n[0] + n[3] > 0.0 {
+        tracing::info!(
+            "the guards' lock per frame: shared {:.0} times ({:.0} contended, {:.2} ms waited), alone {:.0} times ({:.0} contended, {:.2} ms waited)",
+            n[0], n[1], n[2] / 1e6, n[3], n[4], n[5] / 1e6
+        );
+    }
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
 /// its claim ([`Claims`]).
 fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    LOCK_STAT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let g = waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    {
+        LOCK_STAT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LOCK_STAT[2].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    g
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,

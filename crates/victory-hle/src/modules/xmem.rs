@@ -170,6 +170,35 @@ fn take_low_room(size: usize) -> Option<(usize, usize)> {
     Some((at, held))
 }
 
+/// Whether a reservation asked for as `protect` is one only the CPU uses:
+/// a CPU access (not `PAGE_NOACCESS`) and no GPU access (none, or only
+/// `PAGE_GRAPHICS_NOACCESS`).
+fn cpu_only(protect: u32) -> bool {
+    let cpu = protect & 0xff;
+    let gpu = protect & 0x7_f800;
+    cpu != 0 && cpu != 0x01 && (gpu == 0 || gpu == 0x800)
+}
+
+/// `VICTORY_CPU_ONLY_NO_WATCH=1` (off by default; VIKit 5cacb6f has it on):
+/// reservations the title asks for CPU-only ([`cpu_only`]) are made without
+/// `MEM_WRITE_WATCH`. A copy the GPU side ever takes of such memory finds it
+/// not watched and takes it whole, as before the watch, so nothing goes
+/// stale; it only costs where the title gives the GPU memory it reserved
+/// CPU-only (the count in the log says how much was).
+fn cpu_only_no_watch() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var_os("VICTORY_CPU_ONLY_NO_WATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("CPU-only title memory is reserved without the write watch (VICTORY_CPU_ONLY_NO_WATCH=1)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Reservations made unwatched by [`cpu_only_no_watch`], and their bytes.
+static UNWATCHED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -232,7 +261,10 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        // (Memory only the CPU uses, with `VICTORY_CPU_ONLY_NO_WATCH=1`, is
+        // not: VIKit 5cacb6f.)
+        let unwatched = cpu_only(asked) && cpu_only_no_watch();
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !unwatched {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -278,6 +310,19 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && constrained && kind & (MEM_RESERVE_PLACEHOLDER | MEM_WRITE_WATCH) == 0 {
+        let n = UNWATCHED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = UNWATCHED[1].fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(
+                size,
+                protect = format_args!("{asked:#x}"),
+                n,
+                mb = bytes >> 20,
+                "CPU-only title memory reserved without the write watch (VICTORY_CPU_ONLY_NO_WATCH)"
+            );
+        }
     }
     // Whatever was noted of the range before, this is the title's word for
     // it now (`VICTORY_GPU_RO_SKIP`).
@@ -2453,6 +2498,20 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cpu_only_is_a_cpu_access_without_a_gpu_one() {
+        use super::cpu_only;
+        assert!(cpu_only(0x04));
+        assert!(cpu_only(0x804));
+        assert!(!cpu_only(0x01));
+        assert!(!cpu_only(0x801));
+        assert!(!cpu_only(0x00));
+        assert!(!cpu_only(0x2004));
+        assert!(!cpu_only(0x1_0004));
+        assert!(!cpu_only(0x2_2004));
+        assert!(!cpu_only(0x404 | 0x2000));
+    }
+
     use super::*;
 
     fn query(address: *const c_void) -> BasicInformation {

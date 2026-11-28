@@ -1475,7 +1475,7 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    budget: OnceLock<Option<ListBudget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -1640,6 +1640,96 @@ impl Drop for HostList {
         }
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+        // A packed budget goes back once nothing running can still write it.
+        if let Some(Some(ListBudget { piece: Some(piece), .. })) = self.budget.take() {
+            retire(BudgetBack(Some(piece)));
+        }
+    }
+}
+
+/// A host list's indirect-work budget words in memory the CPU maps
+/// ([`HostList::budget`]): the buffer, the host address of the words and
+/// their offset in the buffer, and the piece of a [`BudgetSheet`] they are
+/// (`VICTORY_BUDGET_PACK=1`; else a buffer of their own).
+struct ListBudget {
+    buffer: ID3D12Resource,
+    data: usize,
+    offset: u64,
+    piece: Option<BudgetPiece>,
+}
+
+/// Whether the lists' budgets are cut from shared 64 KiB buffers
+/// (`VICTORY_BUDGET_PACK=1`; off by default). Each list made a 256-byte
+/// buffer of its own, and the driver places every buffer on a 64 KiB
+/// boundary: some 600 lists held about 37 MB for 150 KB of words.
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+/// The bytes of one list's budget words, and of a buffer they are cut from.
+const BUDGET_BYTES: u64 = 256;
+const BUDGET_SHEET_BYTES: u64 = 64 << 10;
+
+/// A shared buffer the budgets are cut from ([`budget_pack`]); kept while
+/// any piece of it is.
+struct BudgetSheet {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+/// One list's budget words in a [`BudgetSheet`].
+struct BudgetPiece {
+    sheet: std::sync::Arc<BudgetSheet>,
+    offset: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapped words are only
+// written by the list that holds the piece.
+unsafe impl Send for BudgetPiece {}
+// SAFETY: as above.
+unsafe impl Sync for BudgetSheet {}
+// SAFETY: as above.
+unsafe impl Send for BudgetSheet {}
+
+/// Pieces no list holds, and the sheets made so far.
+static BUDGET_PIECES: Mutex<(Vec<BudgetPiece>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// A piece of a [`BudgetSheet`] for a list, its words zeroed: a free one, or
+/// one of a new sheet.
+fn take_budget_piece(host: &Host) -> Option<BudgetPiece> {
+    let mut pieces = BUDGET_PIECES.lock().unwrap_or_else(|e| e.into_inner());
+    if pieces.0.is_empty() {
+        let (buffer, data) = host.shared_buffer(BUDGET_SHEET_BYTES)?;
+        let sheet = std::sync::Arc::new(BudgetSheet { buffer, data: data as usize });
+        pieces.1 += 1;
+        tracing::info!(
+            sheets = pieces.1,
+            "a 64 KiB buffer cut into indirect budgets for 256 lists (VICTORY_BUDGET_PACK=1)"
+        );
+        pieces.0.extend(
+            (0..BUDGET_SHEET_BYTES / BUDGET_BYTES)
+                .rev()
+                .map(|i| BudgetPiece { sheet: sheet.clone(), offset: i * BUDGET_BYTES }),
+        );
+    }
+    let piece = pieces.0.pop()?;
+    drop(pieces);
+    // SAFETY: the piece's own mapped words; nothing running writes them
+    // (a piece comes back only through `retire`).
+    unsafe { std::ptr::write_bytes((piece.sheet.data + piece.offset as usize) as *mut u8, 0, BUDGET_BYTES as usize) };
+    Some(piece)
+}
+
+/// A list's budget piece, back to [`BUDGET_PIECES`] when dropped (by
+/// [`retire`], when no submission still running can write it).
+struct BudgetBack(Option<BudgetPiece>);
+
+impl Drop for BudgetBack {
+    fn drop(&mut self) {
+        if let Some(piece) = self.0.take() {
+            BUDGET_PIECES.lock().unwrap_or_else(|e| e.into_inner()).0.push(piece);
         }
     }
 }
@@ -8612,11 +8702,21 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
+        let ListBudget { buffer, data, offset, .. } = self
             .budget
             .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
+                let host = host()?;
+                if budget_pack() {
+                    let piece = take_budget_piece(host)?;
+                    return Some(ListBudget {
+                        buffer: piece.sheet.buffer.clone(),
+                        data: piece.sheet.data + piece.offset as usize,
+                        offset: piece.offset,
+                        piece: Some(piece),
+                    });
+                }
+                let (buffer, data) = host.shared_buffer(BUDGET_BYTES)?;
+                Some(ListBudget { buffer, data: data as usize, offset: 0, piece: None })
             })
             .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
@@ -8648,8 +8748,13 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        // SAFETY: live buffers.
+        Some(unsafe {
+            match card {
+                Some(card) => card.GetGPUVirtualAddress(),
+                None => buffer.GetGPUVirtualAddress() + offset,
+            }
+        })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -8701,7 +8806,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some(Some(ListBudget { buffer: mapped, offset, .. }))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -8714,7 +8819,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

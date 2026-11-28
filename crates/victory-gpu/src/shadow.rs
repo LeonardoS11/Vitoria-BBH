@@ -53,6 +53,9 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// `!pending.is_empty()`, stored under `pending`'s lock after each change
+    /// of it: lets readers skip the lock when nothing is pending.
+    has_pending: std::sync::atomic::AtomicBool,
     /// Subset of `pending` whose bytes were snapshotted into `before`
     /// (untracked shader writes or `VICTORY_DIRTY_CHECK=1`).
     snapshotted: Mutex<Vec<(usize, usize)>>,
@@ -797,8 +800,11 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy: Vec<(usize, usize)> = if !shadow.has_pending.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect()
+        };
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -3464,6 +3470,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
             snapshotted: Mutex::default(),
             populated: Mutex::default(),
             dirty_before: crate::dirty::DirtyBefore::new(),
@@ -3629,10 +3636,12 @@ impl Shadow {
             // lists).
             if self.card.is_some() {
                 pending.push(range);
+                self.has_pending.store(true, Ordering::Release);
                 return;
             }
             let parts = cut(&pending);
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             parts
         } else {
             // With the bitmap (trustno1 #849 759e189): a tracked range is
@@ -3640,6 +3649,7 @@ impl Shadow {
             // taken (an untracked stage's, or all with `VICTORY_DIRTY_CHECK`).
             if !pending.contains(&range) {
                 pending.push(range);
+                self.has_pending.store(true, Ordering::Release);
             }
             if self.card.is_some() || use_dirty {
                 return;
@@ -4066,6 +4076,7 @@ impl Shadow {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -4123,13 +4134,13 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.has_pending.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4495,7 +4506,7 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.has_pending.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4520,7 +4531,7 @@ impl Shadow {
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if from >= to || self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if from >= to || self.has_pending.load(Ordering::Acquire) && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return None;
         }
         Some((from, to))
@@ -5497,6 +5508,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };

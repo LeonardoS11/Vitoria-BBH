@@ -1650,6 +1650,12 @@ static BY_LENGTH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic
 /// memory the GPU does not reach, not in a known reservation.
 #[cfg(feature = "diagnostics")]
 const CLASSES: [&str; 7] = ["0x2404", "0x2004", "0x22004", "0x42404", "other GPU", "not GPU", "unknown"];
+/// Diagnostics: faults opened in reservations the GPU does not reach, by
+/// the other views of the block's physical page: none (the page is shown
+/// only there), only in reservations the GPU does not reach either, at
+/// least one in a reservation the GPU reaches (0x2000).
+#[cfg(feature = "diagnostics")]
+static NOT_GPU_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 #[cfg(feature = "diagnostics")]
 const LENGTHS: [&str; 4] = ["<16 MB", "<256 MB", "<1 GB", ">=1 GB"];
 
@@ -1667,6 +1673,18 @@ fn count_class(row: usize, block: usize, n: u64) {
         None => 6,
     };
     BY_CLASS[row][class].fetch_add(n, Relaxed);
+    if row == 0 && class == 5 {
+        let at = block * BLOCK;
+        let views: Vec<usize> = crate::inplace::pages_of(at).into_iter().filter(|&v| v / BLOCK != block).collect();
+        let kind = if views.is_empty() {
+            0
+        } else if views.iter().any(|&v| crate::wcback::reservation_of(v).is_some_and(|(p, _)| p & 0x2000 != 0)) {
+            2
+        } else {
+            1
+        };
+        NOT_GPU_VIEWS[kind].fetch_add(n, Relaxed);
+    }
     if row == 0
         && let Some((_, len)) = found
     {
@@ -1705,10 +1723,12 @@ pub(crate) fn port_guard_line(frames: f64) {
             CLASSES.iter().zip(&BY_CLASS[row]).map(|(name, c)| format!("{name} {:.1}", take(c))).collect::<Vec<_>>().join(", ")
         };
         let (faults, protected) = (classes(0), classes(1));
+        let views = NOT_GPU_VIEWS.iter().map(take).collect::<Vec<_>>();
         let lengths = LENGTHS.iter().zip(&BY_LENGTH).map(|(name, c)| format!("{name} {:.1}", take(c))).collect::<Vec<_>>().join(", ");
         if n.iter().any(|&v| v > 0.0) {
             tracing::info!(
-                "guards by the reservation's class per frame: faults opened ({faults}); blocks protected at the copy's view ({protected}); faults by the reservation's length ({lengths})"
+                "guards by the reservation's class per frame: faults opened ({faults}); blocks protected at the copy's view ({protected}); faults by the reservation's length ({lengths}); faults where the GPU does not reach, by the page's other views: none {:.1}, only where the GPU does not reach {:.1}, one where it does {:.1}",
+                views[0], views[1], views[2]
             );
             tracing::info!(
                 "guards by the view's origin per frame (GPU page-mapping copies / the others): faults opened {:.1} / {:.1},                  other views protected with a page {:.1} / {:.1}, blocks protected at the copy's view {:.1} / {:.1}",

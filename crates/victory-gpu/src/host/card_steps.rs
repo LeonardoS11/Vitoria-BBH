@@ -680,6 +680,18 @@ mod late {
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_none_or(|v| v != "0"))
     }
 
+    /// Tests: forgets the pages of `[from, to)` learned before (other tests'
+    /// landings learn pages of memory freed since, which this test's own
+    /// allocation may reuse: the dirty-page bitmap's tests of trustno1 #849).
+    #[cfg(test)]
+    pub(super) fn forget(from: usize, to: usize) {
+        if let Some(p) = PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                p.remove(&page);
+            }
+        }
+    }
+
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1195,6 +1207,7 @@ mod tests {
         let card = vec![0u8; 512];
         // SAFETY: inside `memory`.
         unsafe { *(changed as *mut u8).add(88) = 1 };
+        late::forget(page, page + 3 * 4096);
         assert!(!late::written(kept, kept + 32) && !late::written(changed, changed + 240));
         late::compare(&sent, &card);
         assert!(!late::written(kept, kept + 32));

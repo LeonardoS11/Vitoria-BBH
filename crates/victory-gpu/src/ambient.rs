@@ -395,7 +395,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
-    uint mode; uint noted; uint pad1; uint pad2;
+    uint mode; uint noted; uint tinted; uint pad2;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -580,7 +580,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         float3 scaled = had * (want / lum);
         // Of the room's colour as far as it was brighter (the sky is blue).
         float3 tint = room * (want / max(dot(room, LUMA), 1e-6));
-        reflected[at.xy] = lerp(scaled, tint, saturate(1.0 - 1.0 / x));
+        reflected[at.xy] = tinted != 0 ? lerp(scaled, tint, saturate(1.0 - 1.0 / x)) : scaled;
         return;
     }
     float2 size = float2(width, height);
@@ -834,6 +834,9 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// For [`Role::Miss`]: which surfaces its rays are of ([`MISS_OPAQUE`],
+    /// [`MISS_ALPHA`]).
+    pub(crate) layer: u32,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -1057,6 +1060,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     words[16] = mode as u32;
     words[17] = u32::from(noted);
+    // The room's colour for opaque surfaces only: over glass, where the
+    // reflection is most of what is seen, the warm room mixed with the blue
+    // sky came out pink (the aquarium, R-b05 run); skin is of that layer too.
+    words[18] = u32::from(views.layer != MISS_ALPHA);
     list.keep(&pass.marks);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's

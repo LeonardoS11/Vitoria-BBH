@@ -2376,6 +2376,20 @@ fn send_changed() -> bool {
     })
 }
 
+/// `VICTORY_TAKE_64K=1` (off by default): [`Shadow::take`] reads title
+/// memory in pieces of 64 KiB instead of one page at a time, and hands the
+/// changed runs of the whole range to the card side's list in one call.
+fn take_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TAKE_64K").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("copies in the card's memory take title memory 64 KiB at a time (VICTORY_TAKE_64K=1)");
+        }
+        on
+    })
+}
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -4825,8 +4839,10 @@ impl Shadow {
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
-            /// A page of title memory, as read.
+            /// A piece of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            /// With [`take_wide`]: the changed runs of the whole range, joined.
+            static CARD_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
@@ -4836,11 +4852,15 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
+        // (CHECK6960 c51df9f: a read a piece; 64 KiB with `VICTORY_TAKE_64K=1`.)
+        let wide = take_wide();
+        let piece = if wide { 64 << 10 } else { PAGE };
+        TITLE.with_borrow_mut(|title| CARD_RUNS.with_borrow_mut(|card_runs| {
+            card_runs.clear();
+            title.resize(piece, 0);
             let mut at = from;
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
+                let n = (piece - at % piece).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
@@ -4855,7 +4875,17 @@ impl Shadow {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                if wide {
+                    for &(a, len) in &runs {
+                        let (c0, c1) = (at - start + a, at - start + a + len);
+                        match card_runs.last_mut() {
+                            Some(last) if c0 <= last.1 => last.1 = last.1.max(c1),
+                            _ => card_runs.push((c0, c1)),
+                        }
+                    }
+                } else {
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -4867,7 +4897,10 @@ impl Shadow {
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
-        });
+            if !card_runs.is_empty() {
+                self.card_changed_runs(card_runs.drain(..));
+            }
+        }));
         to - from
     }
 

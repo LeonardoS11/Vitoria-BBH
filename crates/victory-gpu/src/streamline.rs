@@ -83,6 +83,11 @@ pub struct Asked {
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
     pub present_hook: bool,
+    /// `VICTORY_FSR_FRAMEGEN=1`: AMD's FSR 3 frame generation where DLSS Frame
+    /// Generation does not run ([`fsr`]), from `fidelityfx_dir`
+    /// (`VICTORY_FIDELITYFX_DIR`; empty: not named, nothing loaded).
+    pub fsr_framegen: bool,
+    pub fidelityfx_dir: PathBuf,
 }
 
 impl Asked {
@@ -91,6 +96,7 @@ impl Asked {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
         let framegen = on("VICTORY_FRAMEGEN");
+        let fsr_framegen = fsr::asked_from_env();
         // `VICTORY_DLSS`: `1`, or the mode's name; `0` or nothing is off.
         let named = match var("VICTORY_DLSS").map(|v| v.trim().to_ascii_lowercase()) {
             None => None,
@@ -130,11 +136,13 @@ impl Asked {
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            fsr_framegen,
+            fidelityfx_dir: fsr::dir_from_env(),
         })
     }
 
     pub fn any(&self) -> bool {
-        self.dlss || self.framegen
+        self.dlss || self.framegen || self.fsr_framegen
     }
 }
 
@@ -144,6 +152,9 @@ impl Asked {
 pub struct Available {
     pub dlss: bool,
     pub framegen: bool,
+    /// AMD's FSR 3 frame generation is loaded ([`fsr`]); it has the presents
+    /// unless DLSS Frame Generation does.
+    pub fsr_framegen: bool,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -193,6 +204,8 @@ macro_rules! once {
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
+
+pub(crate) mod fsr;
 
 impl Drop for Library {
     fn drop(&mut self) {
@@ -327,17 +340,41 @@ pub fn init(asked: &Asked) -> Available {
     if !asked.any() {
         return Available::default();
     }
-    match load_and_init(asked, true) {
-        Ok(available) => available,
-        Err(why) => {
-            tracing::warn!(
-                folder = %asked.dir.display(),
-                "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
-            );
-            Available::default()
+    let available = if asked.dlss || asked.framegen {
+        match load_and_init(asked, true) {
+            Ok(available) => available,
+            Err(why) => {
+                tracing::warn!(
+                    folder = %asked.dir.display(),
+                    "Streamline: {why}; DLSS and frame generation stay off, the title's own upscaling and our present run"
+                );
+                Available::default()
+            }
         }
-    }
+    } else {
+        Available::default()
+    };
+    // FSR 3 frame generation reads the inputs of the title's upscaling, and
+    // the title's own FidelityFX stops the game where it is not the Series
+    // S's (trustno1 df2daaf): only with DLSS upscaling on. Where DLSS Frame
+    // Generation runs, it has the presents and AMD's files are not loaded.
+    let fsr_framegen = if !asked.fsr_framegen {
+        false
+    } else if !available.dlss {
+        tracing::warn!("FSR 3 frame generation needs DLSS upscaling on (VICTORY_DLSS): it stays off");
+        false
+    } else if available.framegen {
+        tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
+        false
+    } else {
+        fsr::init(&asked.fidelityfx_dir)
+    };
+    FSR_ASKED.store(asked.fsr_framegen, Release);
+    Available { fsr_framegen, ..available }
 }
+
+/// `VICTORY_FSR_FRAMEGEN` asked for FSR 3 frame generation (for `FGDEBUG`).
+static FSR_ASKED: AtomicBool = AtomicBool::new(false);
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
     if asked.dir.as_os_str().is_empty() {
@@ -428,7 +465,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen })
+    Ok(Available { dlss, framegen, fsr_framegen: false })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -560,7 +597,7 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen)
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -781,13 +818,16 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
-    let Some(plan) = PLAN.get() else {
-        return Taken::No("Streamline is not loaded");
-    };
-    let dlss = plan.dlss && DLSS_READY.load(Acquire);
-    let framegen = plan.framegen && FG_READY.load(Acquire);
+    let plan = PLAN.get();
+    let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
+    // (FSR 3 frame generation reads the same inputs at the present.)
+    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
     if !dlss && !framegen {
-        return Taken::No("Streamline has no device yet, or its features did not start");
+        return Taken::No(if plan.is_none() {
+            "Streamline is not loaded"
+        } else {
+            "Streamline has no device yet, or its features did not start"
+        });
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
         return Taken::No("a required texture (colour, depth, motion vectors, output) is missing");
@@ -856,7 +896,7 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera });
+    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -867,6 +907,34 @@ struct Noted {
     depth: Source,
     motion: Source,
     camera: plan::Camera,
+    frame_ms: f32,
+}
+
+/// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
+/// and motion vectors with the D3D12 states they are in then.
+pub(crate) struct Inputs {
+    pub(crate) depth: (ID3D12Resource, u32),
+    pub(crate) motion: (ID3D12Resource, u32),
+    pub(crate) camera: plan::Camera,
+    pub(crate) frame_ms: f32,
+}
+
+impl Source {
+    fn current(&self) -> (ID3D12Resource, u32) {
+        match self {
+            Source::Host(t) => (t.texture.clone(), t.state.load(Relaxed)),
+            Source::Fixed(t, state) => (t.clone(), *state),
+        }
+    }
+}
+
+/// The latest upscaling submitted since the last present that took one, if
+/// any (and from now on the last taken).
+pub(crate) fn fresh_inputs() -> Option<Inputs> {
+    let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
+    PRESENTED_ID.store(n.id, Relaxed);
+    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
 }
 
 /// A texture frame generation reads at the present, and the state it is in
@@ -1645,9 +1713,21 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
     asked.framegen = !asked.present_hook;
+    // (`VICTORY_FSR_FRAMEGEN=1`: AMD's files are checked and loaded too, as
+    // a run would where DLSS Frame Generation does not run.)
+    if asked.fsr_framegen {
+        lines.push(format!(
+            "FSR 3 frame generation: AMD's FidelityFX DLLs {} from {}",
+            if fsr::init(&asked.fidelityfx_dir) { "checked and loaded" } else { "did NOT load (see the warning above)" },
+            if asked.fidelityfx_dir.as_os_str().is_empty() { "no folder (VICTORY_FIDELITYFX_DIR)".into() } else { asked.fidelityfx_dir.display().to_string() }
+        ));
+    }
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
-        Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
+        Err(why) => {
+            lines.push(format!("Streamline did not load from {}: {why}", asked.dir.display()));
+            return lines;
+        }
     };
     lines.push(format!(
         "Streamline loaded from {}: DLSS {}, frame generation {} on this GPU",
@@ -1784,6 +1864,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
+                frame_ms: 16.7,
             });
             if let Some(copy) = &copy {
                 lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
@@ -1855,6 +1936,16 @@ pub(crate) fn fg_debug(frames: f64, seconds: f64) -> Option<String> {
         let asked = var("VICTORY_FRAMEGEN").is_some_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
         asked && fgdebug::wanted(var("VICTORY_FG_DEBUG").as_deref(), cfg!(feature = "diagnostics"))
     });
+    if FSR_ASKED.load(Relaxed) && !(FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)) {
+        if !fgdebug::wanted(std::env::var("VICTORY_FG_DEBUG").ok().as_deref(), cfg!(feature = "diagnostics")) {
+            return None;
+        }
+        // FidelityFX reports no count of frames shown: one generated frame is
+        // taken for each present configured with frame generation on.
+        let (log, caption) = fgdebug::fsr_lines(frames, seconds, fsr::debug_counts())?;
+        tracing::info!("{log}");
+        return Some(caption);
+    }
     if !wanted {
         return None;
     }
@@ -1883,6 +1974,11 @@ pub(crate) fn fg_debug(frames: f64, seconds: f64) -> Option<String> {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    if let Some((on, off, failed, hudless)) = fsr::line_counts() {
+        tracing::info!(
+            "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
+        );
+    }
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));

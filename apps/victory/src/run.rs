@@ -72,12 +72,20 @@ pub fn run(
     // with its own FidelityFX upscaling (no Streamline): DLSS's comparison.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     if let Some(asked) = asked.as_ref() {
-        let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+        let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
         if asked.any() || fsr_path {
             println!(
                 "upscaling      DLSS {}, frame generation {}{}",
                 if available.dlss { "on" } else if asked.dlss { "asked, not available (see the log): the title's own upscaling runs" } else { "off" },
-                if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
+                if available.framegen {
+                    "on"
+                } else if available.fsr_framegen {
+                    "by AMD's FSR 3"
+                } else if asked.framegen || asked.fsr_framegen {
+                    "asked, not available"
+                } else {
+                    "off"
+                },
                 upscaler
                     .map(|m| format!(", scene at the {} scale ({}) through the title's FidelityFX path", m.name(), m.scale()))
                     .unwrap_or_default()

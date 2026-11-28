@@ -118,6 +118,35 @@ pub fn lines(s: &Second) -> Option<(String, String)> {
     Some((log, caption))
 }
 
+/// The lines for AMD's FSR 3 frame generation: `presents_on` is `None` where
+/// its swap chain was not made (the files, DLSS upscaling or the swap chain
+/// are missing: the log says which). FidelityFX reports no count: a frame is
+/// taken as generated for each present configured with frame generation on
+/// (`frames_reported=assumed`).
+pub fn fsr_lines(real: f64, seconds: f64, presents_on: Option<u64>) -> Option<(String, String)> {
+    if real < 1.0 || seconds <= 0.0 {
+        return None;
+    }
+    let (state, reason, on) = match presents_on {
+        None => ("off", "fsr_not_loaded_or_no_swap_chain", 0),
+        Some(0) => ("idle", "no_upscaling_in_these_frames", 0),
+        Some(on) => ("on", "ok", on),
+    };
+    let real_fps = real / seconds;
+    let shown_fps = (real + (on as f64).min(real)) / seconds;
+    let real_ms = seconds * 1000.0 / real;
+    let mult = shown_fps / real_fps;
+    let log = format!(
+        "FGDEBUG real_fps={real_fps:.1} shown_fps={shown_fps:.1} real_ms={real_ms:.1} mult={mult:.2} fg={state} status=0x0 reason={reason} presents_on={on} frames_reported=assumed state_failed=0 kind=fsr3"
+    );
+    let caption = if state == "on" {
+        format!(" | FSR FG on: real {real_fps:.0} fps ({real_ms:.1} ms) -> shown ~{shown_fps:.0} fps (x{mult:.2})")
+    } else {
+        format!(" | FSR FG {state}: real {real_fps:.0} fps ({real_ms:.1} ms), nothing generated ({reason})")
+    };
+    Some((log, caption))
+}
+
 /// Whether `VICTORY_FG_DEBUG` (its value, if set) has the lines made.
 pub fn wanted(value: Option<&str>, diagnostics: bool) -> bool {
     match value.map(str::trim) {
@@ -177,6 +206,19 @@ mod tests {
         let s = second(Stage::Ready, 20.0, 10, 20, 0);
         assert_eq!(shown(&s), 30.0);
         assert!(lines(&s).unwrap().0.contains("shown_fps=30.0 real_ms=50.0 mult=1.50 fg=on"));
+    }
+
+    #[test]
+    fn fsr_lines_say_what_is_assumed() {
+        let (log, caption) = fsr_lines(20.0, 1.0, Some(20)).unwrap();
+        assert_eq!(
+            log,
+            "FGDEBUG real_fps=20.0 shown_fps=40.0 real_ms=50.0 mult=2.00 fg=on status=0x0 reason=ok presents_on=20 frames_reported=assumed state_failed=0 kind=fsr3"
+        );
+        assert_eq!(caption, " | FSR FG on: real 20 fps (50.0 ms) -> shown ~40 fps (x2.00)");
+        assert!(fsr_lines(20.0, 1.0, Some(0)).unwrap().0.contains("mult=1.00 fg=idle status=0x0 reason=no_upscaling_in_these_frames "));
+        assert!(fsr_lines(20.0, 1.0, None).unwrap().0.contains("mult=1.00 fg=off status=0x0 reason=fsr_not_loaded_or_no_swap_chain "));
+        assert_eq!(fsr_lines(0.0, 1.0, Some(3)), None);
     }
 
     #[test]

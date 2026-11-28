@@ -172,6 +172,75 @@ pub fn check_folder(dir: &Path, dlss: bool, framegen: bool) -> Result<Checked, S
     Ok(Checked { dir, framegen: all_framegen })
 }
 
+/// AMD's FidelityFX SDK v2.4.0, `Kits/FidelityFX/signedbin` of
+/// GPUOpen-LibrariesAndSDKs/FidelityFX-SDK at that tag (LOCAL).
+pub const AMD_RELEASE: &str = "FidelityFX SDK v2.4.0 (GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, signedbin)";
+const AMD_SIGNER: &str = "Advanced Micro Devices";
+const AMD_PINNED: [(&str, &str); 2] = [
+    ("amd_fidelityfx_loader_dx12.dll", "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb"),
+    ("amd_fidelityfx_framegeneration_dx12.dll", "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6"),
+];
+static AMD_HELD: OnceLock<Vec<File>> = OnceLock::new();
+
+/// What may be in AMD's folder: the two pinned files, both, and nothing else
+/// that loads.
+fn amd_folder_names(names: &[String]) -> Result<(), String> {
+    for name in names.iter().filter(|n| loads(n)) {
+        if !AMD_PINNED.iter().any(|(p, _)| p.eq_ignore_ascii_case(name)) {
+            return Err(format!("{name} is not a file of {AMD_RELEASE}: the folder must hold its two pinned files alone"));
+        }
+    }
+    for (p, _) in AMD_PINNED {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(p)) {
+            return Err(format!("{p} is missing"));
+        }
+    }
+    Ok(())
+}
+
+/// The folder of AMD's FidelityFX DLLs for FSR frame generation, by the rule
+/// of [`check_folder`]: the two pinned files and nothing else that loads, each
+/// by its SHA-256 and signed by AMD, held open from here on. The folder's
+/// full path.
+pub fn check_amd_folder(dir: &Path) -> Result<PathBuf, String> {
+    if AMD_HELD.get().is_some() {
+        return Err("the folder was checked before".into());
+    }
+    let dir = std::fs::canonicalize(dir).map_err(|e| format!("the folder is not there ({e})"))?;
+    let dir = match dir.to_str().and_then(|t| t.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => dir,
+    };
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() || kind.is_symlink() {
+            return Err(format!("{name} in the folder is a folder or a link: the folder must hold the pinned files alone"));
+        }
+        names.push(name);
+    }
+    amd_folder_names(&names)?;
+    let mut held = Vec::new();
+    for name in names.iter().filter(|n| loads(n)) {
+        let (_, pinned) = AMD_PINNED.iter().find(|(p, _)| p.eq_ignore_ascii_case(name)).ok_or("a file that is not pinned")?;
+        let file = open_held(&dir.join(name)).map_err(|e| format!("{name} could not be opened for us alone to hold ({e})"))?;
+        let hash = sha256(&file).map_err(|e| format!("{name} could not be hashed ({e})"))?;
+        if hash != *pinned {
+            return Err(format!("{name} has SHA-256 {hash}, not {pinned} ({AMD_RELEASE})"));
+        }
+        let signer = signer(&dir.join(name), &file)?;
+        if signer != AMD_SIGNER {
+            return Err(format!("{name} is signed by {signer:?}, not {AMD_SIGNER:?}"));
+        }
+        tracing::info!(file = name.as_str(), sha256 = hash.as_str(), signer = signer.as_str(), "FidelityFX: file checked and held");
+        held.push(file);
+    }
+    AMD_HELD.set(held).map_err(|_| "the folder was checked before".to_string())?;
+    Ok(dir)
+}
+
 /// Opens for reading, letting others read only: no write, rename or delete
 /// goes through while the handle is open.
 fn open_held(path: &Path) -> std::io::Result<File> {

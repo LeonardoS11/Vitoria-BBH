@@ -7897,7 +7897,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = host()?.list_uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -7978,7 +7978,7 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let buffer = host()?.list_uav_buffer(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -8000,7 +8000,7 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let made = host()?.list_uav_buffer(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -8623,6 +8623,20 @@ fn ahead_of_writes() -> bool {
 /// earlier than its step: the title's bytes are the same until a step writes
 /// title memory, and behind such a step everything is asked for again, as it
 /// was.
+/// `VICTORY_REFRESH_BIG_FIRST=1` (off by default here; on upstream): the
+/// refreshes of copies in front of a submission go to the threads the
+/// longest first, not in address order (trustno1 #831 9b18952).
+fn big_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REFRESH_BIG_FIRST").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("refreshes in front of a submission go to the threads the longest first (VICTORY_REFRESH_BIG_FIRST)");
+        }
+        on
+    })
+}
+
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
@@ -9196,6 +9210,11 @@ impl Batch {
         let updates = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // The longest spans first (`VICTORY_REFRESH_BIG_FIRST=1`), so the
+        // join does not wait for one long span taken last.
+        if big_first() {
+            spans.sort_by_key(|(_, from, to)| std::cmp::Reverse(to - from));
+        }
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
             // The textures first: they are the longer pieces.
@@ -11000,6 +11019,36 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_waited(size, true)
+    }
+
+    /// [`Host::uav_buffer`] for a host list's own scratch (its indirect
+    /// budget, arguments and batched clamps' records), bound only by root
+    /// views and indirect arguments of the list being recorded, which is sent
+    /// after the buffer is made, never named by a descriptor heap that a list
+    /// already sent may read. As [`wait_resident`] says, lists sent after new
+    /// memory wait for its mapping themselves.
+    ///
+    /// `VICTORY_LIST_BUFFERS_WAIT=0`: made without `MakeResident` and the
+    /// wait for the mapping (upstream's default; a ten-minute run there
+    /// waited 45,200 times, 25 s, for these). Unset or 1, the default here:
+    /// waited for, as before, since a list already sent that read one would
+    /// lose the card (trustno1 #831 9b18952).
+    pub(crate) fn list_uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        static WAIT: OnceLock<bool> = OnceLock::new();
+        let wait = *WAIT.get_or_init(|| {
+            let wait = std::env::var_os("VICTORY_LIST_BUFFERS_WAIT").is_none_or(|v| v != "0");
+            if !wait {
+                tracing::info!("a host list's own scratch buffers are not waited for (VICTORY_LIST_BUFFERS_WAIT=0)");
+            }
+            wait
+        });
+        self.uav_buffer_waited(size, wait)
+    }
+
+    /// [`Host::uav_buffer`], made resident and waited for if `wait` (and
+    /// [`wait_resident`]).
+    fn uav_buffer_waited(&self, size: u64, wait: bool) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11025,7 +11074,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                if wait { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -11036,7 +11085,11 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if wait {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device))
+        } else {
+            made
+        };
         match made {
             Ok(()) => buffer,
             Err(e) => {

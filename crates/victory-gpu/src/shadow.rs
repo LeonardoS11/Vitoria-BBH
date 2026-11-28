@@ -1589,6 +1589,89 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// `VICTORY_WIDE_OWN=1` (off by default here; on upstream): a caller of
+/// [`wide`] runs only its own jobs while it waits for them, not any job in
+/// the kept threads' queue.
+///
+/// The queue is shared: the submitting thread (and with
+/// `VICTORY_SEND_THREAD` the sending one) took the next job whoever had put
+/// it there (the landing's compares, the copy-back's merges) and the title's
+/// frame waited for work that was not its own. The kept threads still take
+/// any caller's jobs. From trustno1 #831 (9b18952): with the others of its
+/// lot, the submitting thread went from 67.4 to 57.8 ms a frame there
+/// (RTX 5070 Ti, Ryzen 5 5600X).
+fn wide_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WIDE_OWN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a caller of the kept threads runs only its own jobs while it waits (VICTORY_WIDE_OWN)");
+        }
+        on
+    })
+}
+
+/// One [`wide`] call's jobs, with [`wide_own`].
+struct WideBatch {
+    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// Jobs not done yet, read without the lock (for [`wait_spin`]).
+    undone: std::sync::atomic::AtomicUsize,
+    left: Mutex<usize>,
+    done: std::sync::Condvar,
+}
+
+impl WideBatch {
+    /// Runs the next job of the batch; false if none was left to take.
+    fn run_one(&self) -> bool {
+        let Some(job) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            return false;
+        };
+        job();
+        self.undone.fetch_sub(1, Ordering::Release);
+        let mut n = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.done.notify_all();
+        }
+        true
+    }
+}
+
+/// [`wide`] with [`wide_own`]: the jobs stay in a batch of their own; the
+/// kept threads' queue gets a ticket for each helper woken (one for each job
+/// beyond the one the caller takes at once, at most all of them), and a
+/// ticket runs what is left of the batch, if anything.
+fn wide_batch(workers: &'static Workers, jobs: Vec<Job>) {
+    let n = jobs.len();
+    let tickets = (n - 1).min(wide_threads());
+    let batch = Arc::new(WideBatch {
+        jobs: Mutex::new(jobs.into()),
+        undone: std::sync::atomic::AtomicUsize::new(n),
+        left: Mutex::new(n),
+        done: std::sync::Condvar::new(),
+    });
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..tickets {
+            let batch = batch.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || while batch.run_one() {}));
+        }
+    }
+    if tickets >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..tickets).for_each(|_| workers.more.notify_one());
+    }
+    while batch.run_one() {}
+    spin_for(wait_spin(), || batch.undone.load(Ordering::Acquire) == 0);
+    spin(|| batch.left.try_lock().is_ok_and(|n| *n == 0));
+    let mut left = batch.left.lock().unwrap_or_else(|e| e.into_inner());
+    while *left > 0 {
+        left = batch.done.wait(left).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -1600,6 +1683,10 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    if wide_own() {
+        wide_batch(workers, jobs);
+        return;
+    }
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     // Jobs not done yet, for [`wait_spin`]: read without the lock the helpers
     // take when they are done (the count under the lock is the one waited on).

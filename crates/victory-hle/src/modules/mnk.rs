@@ -2,6 +2,7 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -27,9 +28,60 @@ const BUTTONS: &[(&str, u32)] = &[
 ];
 const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
 
-struct Bindings {
+/// Keys and what each does, for one situation (on foot, in a vehicle).
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Layout {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
+}
+
+impl Layout {
+    /// Binds `keys` to the output named `out`; `false` when no output has that name.
+    fn bind(&mut self, out: &str, keys: &[u8]) -> bool {
+        if let Some((_, bit)) = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)) {
+            self.buttons.extend(keys.iter().map(|k| (*k, *bit)));
+        } else if let Some(index) = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)) {
+            self.axes[index].extend(keys);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Takes `key` out of every role.
+    fn free(&mut self, key: u8) {
+        self.buttons.retain(|(k, _)| *k != key);
+        for axis in &mut self.axes {
+            axis.retain(|k| *k != key);
+        }
+    }
+
+    fn pad(&self, held: impl Fn(u8) -> bool + Copy, stick: [f32; 2]) -> PadState {
+        let axes = self.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+        PadState {
+            buttons: self.buttons.iter().filter(|(vk, _)| held(*vk)).fold(0, |v, (_, bit)| v | bit),
+            left_trigger: axes[0],
+            right_trigger: axes[1],
+            left_x: axes[3] - axes[2],
+            left_y: axes[5] - axes[4],
+            right_x: stick[0],
+            right_y: stick[1],
+        }
+    }
+}
+
+/// The file's bindings. The vehicle layout is the on-foot one with the
+/// `Vehicle.*` lines over it: a key named in one of them loses what it does
+/// on foot (the idea of ExoCalibra's on-foot and vehicle layouts, d0f3daa).
+/// A file without those lines has no vehicle layout and nothing switches.
+struct Bindings {
+    foot: Layout,
+    vehicle: Option<Layout>,
+    /// Keys that switch the layout and still do what their layout says
+    /// (the key that enters and leaves a vehicle).
+    toggle: Vec<u8>,
+    /// Keys that only switch the layout, to put it right when out of step.
+    switch: Vec<u8>,
     sensitivity: f32,
 }
 
@@ -55,6 +107,7 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "CAPSLOCK" => 20,
         "ESC" => 27,
         "SPACE" => 32,
         "LEFT" => 37,
@@ -66,11 +119,11 @@ fn key(name: &str) -> Option<u8> {
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
-    let mut b = Bindings {
-        buttons: Vec::new(),
-        axes: Default::default(),
-        sensitivity: 0.045,
-    };
+    let mut foot = Layout::default();
+    let mut over = Layout::default();
+    let mut freed = Vec::new();
+    let (mut toggle, mut switch) = (Vec::new(), Vec::new());
+    let mut sensitivity = 0.045;
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -80,7 +133,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
         if out.eq_ignore_ascii_case("Sensitivity") {
-            b.sensitivity = input
+            sensitivity = input
                 .trim()
                 .parse::<f32>()
                 .ok()
@@ -92,20 +145,63 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some((_, bit)) = BUTTONS
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(out))
-        {
-            b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
-        } else {
-            let index = AXES
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(out))
-                .ok_or_else(err)?;
-            b.axes[index].extend(keys);
+        if out.eq_ignore_ascii_case("VehicleToggle") {
+            toggle.extend(keys);
+        } else if out.eq_ignore_ascii_case("VehicleSwitch") {
+            switch.extend(keys);
+        } else if let Some(out) = strip_prefix_ignore_case(out, "Vehicle.") {
+            freed.extend(&keys);
+            if !out.eq_ignore_ascii_case("Free") && !over.bind(out, &keys) {
+                return Err(err());
+            }
+        } else if !foot.bind(out, &keys) {
+            return Err(err());
         }
     }
-    Ok(b)
+    let vehicle = (!freed.is_empty()).then(|| {
+        let mut vehicle = foot.clone();
+        for key in freed {
+            vehicle.free(key);
+        }
+        vehicle.buttons.extend(over.buttons);
+        for (to, from) in vehicle.axes.iter_mut().zip(over.axes) {
+            to.extend(from);
+        }
+        vehicle
+    });
+    Ok(Bindings { foot, vehicle, toggle, switch, sensitivity })
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
+}
+
+/// Whether the vehicle layout is on, and whether a switching key was down at
+/// the last sample (one switch per press). Not in [`Mouse`], which starts
+/// over whenever the window loses the focus.
+static VEHICLE: AtomicBool = AtomicBool::new(false);
+static SWITCH_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The layout after a sample: it changes when a switching key goes down.
+fn switched(vehicle: bool, was_held: bool, held: bool) -> bool {
+    vehicle != (held && !was_held)
+}
+
+impl Bindings {
+    /// The layout for this sample, switching it first if a switching key went down.
+    fn layout(&self, held: impl Fn(u8) -> bool + Copy) -> &Layout {
+        let Some(vehicle) = &self.vehicle else { return &self.foot };
+        let down = self.toggle.iter().chain(&self.switch).copied().any(held);
+        let before = VEHICLE.load(Relaxed);
+        let now = switched(before, SWITCH_HELD.swap(down, Relaxed), down);
+        if now != before {
+            VEHICLE.store(now, Relaxed);
+            victory_gpu::caption_note(if now { " [veiculo: W/S aceleram]" } else { "" });
+            tracing::info!(vehicle = now, "mouse and keyboard: layout switched");
+        }
+        if now { vehicle } else { &self.foot }
+    }
 }
 
 fn config() -> Option<&'static Bindings> {
@@ -122,7 +218,12 @@ fn config() -> Option<&'static Bindings> {
                 .map_err(|e| e.to_string())
                 .and_then(|s| parse(&s))
             {
-                Ok(b) => Some(b),
+                Ok(b) => {
+                    if b.vehicle.is_some() && b.toggle.is_empty() && b.switch.is_empty() {
+                        tracing::warn!("mouse and keyboard: Vehicle.* lines but no VehicleToggle or VehicleSwitch key; the vehicle layout cannot be reached");
+                    }
+                    Some(b)
+                }
                 Err(e) => {
                     tracing::warn!("mouse and keyboard off: {e}");
                     None
@@ -218,6 +319,7 @@ pub(super) fn sample() -> Option<PadState> {
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
+        SWITCH_HELD.store(false, Relaxed);
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
@@ -242,23 +344,7 @@ pub(super) fn sample() -> Option<PadState> {
         m.last = Some(now);
     }
     let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
-    let axes = b
-        .axes
-        .each_ref()
-        .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
-    Some(PadState {
-        buttons: b
-            .buttons
-            .iter()
-            .filter(|(vk, _)| held(*vk))
-            .fold(0, |v, (_, bit)| v | bit),
-        left_trigger: axes[0],
-        right_trigger: axes[1],
-        left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
-        right_x: m.stick[0],
-        right_y: m.stick[1],
-    })
+    Some(b.layout(held).pad(held, m.stick))
 }
 
 #[cfg(test)]
@@ -285,9 +371,59 @@ mod tests {
     #[test]
     fn shipped_profile_maps_triggers_and_vehicle() {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
-        assert_eq!(b.axes[1], [1]);
-        assert_eq!(b.axes[0], [2]);
-        assert!(b.buttons.contains(&(b'F', Y)));
+        assert_eq!(b.foot.axes[1], [1]);
+        assert_eq!(b.foot.axes[0], [2]);
+        assert!(b.foot.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
+        // Space jumps (A), Shift is on X.
+        assert!(b.foot.buttons.contains(&(32, A)) && b.foot.buttons.contains(&(16, X)));
+        // In a vehicle W and S are the triggers and no longer the stick; A and D still steer.
+        let v = b.vehicle.as_ref().unwrap();
+        let w = v.pad(|k| k == b'W', [0.0; 2]);
+        assert_eq!((w.right_trigger, w.left_trigger, w.left_y), (1.0, 0.0, 0.0));
+        let s = v.pad(|k| k == b'S', [0.0; 2]);
+        assert_eq!((s.right_trigger, s.left_trigger, s.left_y), (0.0, 1.0, 0.0));
+        assert_eq!(v.pad(|k| k == b'D', [0.0; 2]).left_x, 1.0);
+        // The left mouse button no longer accelerates there.
+        assert_eq!(v.pad(|k| k == 1, [0.0; 2]).right_trigger, 0.0);
+        // On foot nothing changed: W walks, the left button is RT.
+        let w = b.foot.pad(|k| k == b'W', [0.0; 2]);
+        assert_eq!((w.left_y, w.right_trigger), (1.0, 0.0));
+        assert_eq!(b.foot.pad(|k| k == 1, [0.0; 2]).right_trigger, 1.0);
+        assert_eq!(b.toggle, [b'F']);
+        assert!(b.switch.contains(&b'G'));
+    }
+
+    #[test]
+    fn a_file_without_vehicle_lines_is_as_before() {
+        let b = parse("MoveUp = W\nRT = Mouse1\nA = Shift, Enter\nSensitivity = 0.2").unwrap();
+        assert!(b.vehicle.is_none() && b.toggle.is_empty() && b.switch.is_empty());
+        assert_eq!(b.sensitivity, 0.2);
+        assert_eq!(b.foot.buttons, [(16, A), (13, A)]);
+        // Nothing switches without a vehicle layout, whatever is held.
+        assert!(std::ptr::eq(b.layout(|_| true), &b.foot));
+    }
+
+    #[test]
+    fn vehicle_lines_take_the_key_from_its_role_on_foot() {
+        let b = parse("MoveUp = W\nX = Space\nRT = Mouse1\nVehicle.RT = W\nVehicle.RB = Space\nvehicle.free = Mouse1\nVehicleSwitch = CapsLock").unwrap();
+        let v = b.vehicle.unwrap();
+        assert_eq!(v.axes[5], [] as [u8; 0]);
+        assert_eq!(v.axes[1], [b'W']);
+        assert_eq!(v.buttons, [(32, RIGHT_SHOULDER)]);
+        assert_eq!(b.switch, [20]);
+        assert!(parse("Vehicle.Banana = W").is_err());
+        assert!(parse("Vehicle.RT = NotAKey").is_err());
+    }
+
+    #[test]
+    fn the_layout_switches_once_per_press() {
+        let mut vehicle = false;
+        let mut was = false;
+        for (held, expect) in [(false, false), (true, true), (true, true), (false, true), (true, false), (false, false)] {
+            vehicle = switched(vehicle, was, held);
+            was = held;
+            assert_eq!(vehicle, expect);
+        }
     }
 }

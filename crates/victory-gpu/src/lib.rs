@@ -164,3 +164,16 @@ pub use watch::{
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+/// A short note after the window's caption (the input layer's layout, say); empty for none.
+static CAPTION_NOTE: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
+
+/// Sets the note shown after the window's caption, at its next update.
+pub fn caption_note(note: &'static str) {
+    *CAPTION_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = note;
+}
+
+#[allow(dead_code)]
+pub(crate) fn the_caption_note() -> &'static str {
+    *CAPTION_NOTE.lock().unwrap_or_else(|e| e.into_inner())
+}

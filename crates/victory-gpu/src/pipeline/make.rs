@@ -41,8 +41,27 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// A pass over the screen ([`GraphicsState::screen_pass`]).
+    /// A pass over the screen ([`GraphicsState::screen_pass`]), or a
+    /// first-scene producer ([`scene_input`]).
     screen: bool,
+    /// Started when the title creates it, even on a cold start
+    /// ([`scene_input`]).
+    scene_input: bool,
+}
+
+/// The compute program that builds the heads' blend-shape map, which the
+/// title dispatches once: a dispatch dropped while its pipeline was still
+/// being made left the faces without their skin, eyes and teeth floating
+/// (the pipeline was made 29.8 s after its first bind on an RTX 4090 and an
+/// RTX 4080 SUPER with a cold cache; trustno1 #703 3a9f195). Made at
+/// creation it was ready long before that bind.
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
+/// Whether `shaders` make a pipeline the first scene needs at once, made at
+/// the title's creation of it whatever an earlier run saw, and waited for
+/// with the passes over the screen ([`screen_budget`]).
+fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.hash == HEAD_BLEND_SHAPE_MAP)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -59,8 +78,10 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let scene_input = scene_input(&shaders);
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: scene_input || graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            scene_input,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -246,7 +267,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
+/// A first-scene producer ([`scene_input`]) is started at once in any case,
+/// ahead of the others.
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.scene_input {
+        start(p, REQUESTED);
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -617,6 +644,30 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// The heads' blend-shape map is a first-scene producer: started when the
+    /// title creates its pipeline, and its dispatch waits with the passes over
+    /// the screen's budget, not the ordinary one.
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                probe: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+            })
+        };
+        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
+        assert!(head.scene_input && head.screen, "made at creation, with the screen passes' budget");
+        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        assert!(!other.scene_input && !other.screen);
     }
 
     #[test]

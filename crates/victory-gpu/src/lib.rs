@@ -67,6 +67,7 @@ mod port_journal;
 mod land;
 pub mod list;
 pub mod object;
+mod pagemap;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

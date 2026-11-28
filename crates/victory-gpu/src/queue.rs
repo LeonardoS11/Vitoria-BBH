@@ -934,6 +934,7 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    crate::pagemap::presenting();
     let called = crate::timeline::span("the title's Present");
     #[cfg(windows)]
     let _critical = crate::critical::Timed::new(crate::critical::present);
@@ -1222,6 +1223,8 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // Its cost to the calling thread, by part (diagnostics; Steenax6 4e53ceb).
+    let mut stat = crate::pagemap::Call::begin();
     // The console maps the pages behind the work the title sent before it:
     // what the queues' lines hold and is free to run runs first, from this
     // thread. Without it the host device was lost at the open world's entry
@@ -1232,6 +1235,8 @@ extern "system" fn copy_page_mappings(
     if remap_sync() {
         before_sync();
     }
+    stat.took(crate::pagemap::Part::Sync);
+    stat.took(crate::pagemap::Part::Land);
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
@@ -1250,11 +1255,13 @@ extern "system" fn copy_page_mappings(
         if b.ranges.is_null() {
             continue;
         }
+        stat.batch();
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
         let mut at = b.destination;
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
+            stat.range(r.kind, r.count);
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
@@ -1270,6 +1277,8 @@ extern "system" fn copy_page_mappings(
     if let Some(many) = many {
         ok &= many(&gathered);
     }
+    stat.took(crate::pagemap::Part::Remap);
+    drop(stat);
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));

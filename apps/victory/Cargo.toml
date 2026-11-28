@@ -19,12 +19,17 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+# Multiplayer client (feature `mp`, off by default).
+g6mp-client = { path = "../../crates/g6mp-client", default-features = false, optional = true }
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
+# Multiplayer: starts the g6mp client when VICTORY_MP=<cfg> is set (launcher's
+# Multiplayer mode). Off by default.
+mp = ["dep:g6mp-client"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

@@ -82,6 +82,10 @@ struct Bindings {
     toggle: Vec<u8>,
     /// Keys that only switch the layout, to put it right when out of step.
     switch: Vec<u8>,
+    /// Keys that turn the menu mode on and off; none, no menu mode.
+    menu_toggle: Vec<u8>,
+    /// Pixels of mouse travel for one step of the selection in the menu mode.
+    menu_step: f32,
     sensitivity: f32,
 }
 
@@ -123,6 +127,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
     let mut over = Layout::default();
     let mut freed = Vec::new();
     let (mut toggle, mut switch) = (Vec::new(), Vec::new());
+    let mut menu_toggle = Vec::new();
+    let mut menu_step = 48.0;
     let mut sensitivity = 0.045;
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -141,11 +147,22 @@ fn parse(file: &str) -> Result<Bindings, String> {
                 .ok_or_else(err)?;
             continue;
         }
+        if out.eq_ignore_ascii_case("MenuStep") {
+            menu_step = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| (8.0..=400.0).contains(s))
+                .ok_or_else(err)?;
+            continue;
+        }
         let keys = input
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
-        if out.eq_ignore_ascii_case("VehicleToggle") {
+        if out.eq_ignore_ascii_case("MenuToggle") {
+            menu_toggle.extend(keys);
+        } else if out.eq_ignore_ascii_case("VehicleToggle") {
             toggle.extend(keys);
         } else if out.eq_ignore_ascii_case("VehicleSwitch") {
             switch.extend(keys);
@@ -169,7 +186,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         }
         vehicle
     });
-    Ok(Bindings { foot, vehicle, toggle, switch, sensitivity })
+    Ok(Bindings { foot, vehicle, toggle, switch, menu_toggle, menu_step, sensitivity })
 }
 
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -182,6 +199,19 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 /// over whenever the window loses the focus.
 static VEHICLE: AtomicBool = AtomicBool::new(false);
 static SWITCH_HELD: AtomicBool = AtomicBool::new(false);
+/// The same for the menu mode.
+static MENU_MODE: AtomicBool = AtomicBool::new(false);
+static MENU_HELD: AtomicBool = AtomicBool::new(false);
+
+/// What the window's caption says of the modes that are on.
+fn note() {
+    victory_gpu::caption_note(match (VEHICLE.load(Relaxed), MENU_MODE.load(Relaxed)) {
+        (false, false) => "",
+        (true, false) => " [veiculo: W/S aceleram]",
+        (false, true) => " [menu: mouse move a selecao]",
+        (true, true) => " [veiculo: W/S aceleram] [menu: mouse move a selecao]",
+    });
+}
 
 /// The layout after a sample: it changes when a switching key goes down.
 fn switched(vehicle: bool, was_held: bool, held: bool) -> bool {
@@ -197,10 +227,75 @@ impl Bindings {
         let now = switched(before, SWITCH_HELD.swap(down, Relaxed), down);
         if now != before {
             VEHICLE.store(now, Relaxed);
-            victory_gpu::caption_note(if now { " [veiculo: W/S aceleram]" } else { "" });
+            note();
             tracing::info!(vehicle = now, "mouse and keyboard: layout switched");
         }
         if now { vehicle } else { &self.foot }
+    }
+
+    /// Whether the menu mode is on for this sample, switching it first if its key went down.
+    fn menu(&self, held: impl Fn(u8) -> bool + Copy) -> bool {
+        if self.menu_toggle.is_empty() {
+            return false;
+        }
+        let down = self.menu_toggle.iter().copied().any(held);
+        let before = MENU_MODE.load(Relaxed);
+        let now = switched(before, MENU_HELD.swap(down, Relaxed), down);
+        if now != before {
+            MENU_MODE.store(now, Relaxed);
+            note();
+            tracing::info!(menu = now, "mouse and keyboard: menu mode switched");
+        }
+        now
+    }
+}
+
+/// The menu mode: the layer cannot tell when the title shows a menu, so a key
+/// turns it on. The mouse then moves the selection, a press of the
+/// directional pad for every `step` pixels it travels, and its buttons are
+/// A and B; the camera stays still.
+#[derive(Default)]
+struct Menu {
+    travel: [f32; 2],
+    press: Option<(u32, Instant)>,
+    last_motion: Option<Instant>,
+}
+
+/// How long a step holds the direction down, and the pause before the next.
+const MENU_PRESS: Duration = Duration::from_millis(70);
+const MENU_REST: Duration = Duration::from_millis(50);
+
+impl Menu {
+    fn moved(&mut self, delta: [i32; 2], now: Instant, step: f32) {
+        if delta != [0, 0] {
+            self.last_motion = Some(now);
+            for (t, d) in self.travel.iter_mut().zip(delta) {
+                *t = (*t + d as f32).clamp(-2.0 * step, 2.0 * step);
+            }
+        } else if self.last_motion.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
+            self.travel = [0.0; 2];
+        }
+        if self.press.is_some_and(|(_, since)| now.duration_since(since) < MENU_PRESS + MENU_REST) {
+            return;
+        }
+        let axis = usize::from(self.travel[1].abs() > self.travel[0].abs());
+        if self.travel[axis].abs() < step {
+            return;
+        }
+        let forward = self.travel[axis] > 0.0;
+        let bit = match (axis, forward) {
+            (0, true) => RIGHT,
+            (0, false) => LEFT,
+            (_, true) => DOWN,
+            (_, false) => UP,
+        };
+        self.travel[axis] -= if forward { step } else { -step };
+        self.travel[1 - axis] = 0.0;
+        self.press = Some((bit, now));
+    }
+
+    fn buttons(&self, now: Instant) -> u32 {
+        self.press.filter(|(_, since)| now.duration_since(*since) < MENU_PRESS).map_or(0, |(bit, _)| bit)
     }
 }
 
@@ -245,6 +340,7 @@ struct Mouse {
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
+    menu: Menu,
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
@@ -320,6 +416,7 @@ pub(super) fn sample() -> Option<PadState> {
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
         SWITCH_HELD.store(false, Relaxed);
+        MENU_HELD.store(false, Relaxed);
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
@@ -328,6 +425,8 @@ pub(super) fn sample() -> Option<PadState> {
             ..Default::default()
         };
     }
+    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+    let menu = b.menu(held);
     let now = Instant::now();
     let elapsed = m
         .last
@@ -340,11 +439,25 @@ pub(super) fn sample() -> Option<PadState> {
             [0, 0]
         };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        if menu {
+            m.menu.moved(delta, now, b.menu_step);
+            m.velocity = [0.0; 2];
+            m.stick = [0.0; 2];
+        } else {
+            m.menu = Menu::default();
+            m.update_look(delta, now, elapsed, b.sensitivity);
+        }
         m.last = Some(now);
     }
-    let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
-    Some(b.layout(held).pad(held, m.stick))
+    let layout = b.layout(held);
+    if !menu {
+        return Some(layout.pad(held, m.stick));
+    }
+    // In the menu mode the mouse buttons are A and B, whatever their lines say.
+    let mut pad = layout.pad(|vk| vk != 1 && vk != 2 && held(vk), [0.0; 2]);
+    pad.buttons |= m.menu.buttons(now);
+    pad.buttons |= if held(1) { A } else { 0 } | if held(2) { B } else { 0 };
+    Some(pad)
 }
 
 #[cfg(test)]
@@ -415,6 +528,45 @@ mod tests {
         assert_eq!(b.switch, [20]);
         assert!(parse("Vehicle.Banana = W").is_err());
         assert!(parse("Vehicle.RT = NotAKey").is_err());
+    }
+
+    #[test]
+    fn the_menu_mode_is_off_without_its_line() {
+        let b = parse(include_str!("../../../../bindings.ini")).unwrap();
+        assert!(b.menu_toggle.is_empty() && !b.menu(|_| true));
+        let b = parse("MenuToggle = M\nMenuStep = 60").unwrap();
+        assert_eq!((b.menu_toggle.as_slice(), b.menu_step), (&[b'M'][..], 60.0));
+        assert!(parse("MenuStep = 2").is_err() && parse("MenuToggle = Banana").is_err());
+    }
+
+    #[test]
+    fn mouse_travel_steps_the_selection_once_per_step() {
+        let mut m = Menu::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // 40 pixels to the right: not a step yet.
+        m.moved([40, 3], start, 48.0);
+        assert_eq!(m.buttons(start), 0);
+        // 48 reached: one press of right, held 70 ms.
+        m.moved([10, 0], start + ms(8), 48.0);
+        assert_eq!(m.buttons(start + ms(8)), RIGHT);
+        assert_eq!(m.buttons(start + ms(70)), RIGHT);
+        assert_eq!(m.buttons(start + ms(80)), 0);
+        // More travel during the press and the pause after it waits its turn.
+        m.moved([60, 0], start + ms(16), 48.0);
+        assert_eq!(m.press.unwrap().1, start + ms(8));
+        m.moved([0, 0], start + ms(130), 48.0);
+        assert_eq!((m.buttons(start + ms(130)), m.press.unwrap().1), (RIGHT, start + ms(130)));
+        // Up the screen is up, and the larger axis wins.
+        let mut m = Menu::default();
+        m.moved([20, -90], start, 48.0);
+        assert_eq!(m.buttons(start), UP);
+        assert_eq!(m.travel[0], 0.0);
+        // Travel left over is dropped after the mouse rests.
+        let mut m = Menu::default();
+        m.moved([30, 0], start, 48.0);
+        m.moved([0, 0], start + ms(400), 48.0);
+        assert_eq!(m.travel, [0.0; 2]);
     }
 
     #[test]

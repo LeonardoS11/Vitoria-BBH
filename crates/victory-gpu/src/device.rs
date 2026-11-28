@@ -349,11 +349,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// object `out` names and draws with it. On failure it creates the same
+/// pipeline the ordinary way (found upstream, Marvisak #3163): after 0x1c8
+/// from a stream (0x2b0), after 0x218 as a compute pipeline (0x1f0), so a
+/// refusal costs that creation, not the pipeline. They are the title's
+/// precompiled pipelines (`v2.d3d12PipelineCache` in `shaders.rpf`);
+/// `victory pipeline-cache --seed` writes them into the pipeline book
+/// offline so that `victory warm` has made them before the title asks. The
+/// calls fail as they always did, with `out` null, and the first ones log
+/// the description's words and what its first word points at.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(

@@ -1191,7 +1191,8 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if super::mnk::enabled() {
+            // With one pad the keyboard's stand-in is merged with the host pads, so a pad still works beside the mouse.
+            if super::mnk::enabled() && !super::one_pad() {
                 return None;
             }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {

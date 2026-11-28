@@ -113,13 +113,18 @@ fn config() -> Option<&'static Bindings> {
     CONFIG
         .get_or_init(|| {
             let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
+            // A scripted run (VICTORY_KEYS) drives the stand-in pad; mouse and keyboard would take it over.
+            if std::env::var_os("VICTORY_KEYS").is_some_and(|k| !k.is_empty()) {
+                tracing::warn!("mouse and keyboard off: VICTORY_KEYS is set (a scripted run)");
+                return None;
+            }
             match std::fs::read_to_string(file)
                 .map_err(|e| e.to_string())
                 .and_then(|s| parse(&s))
             {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    eprintln!("Mouse and keyboard disabled: {e}");
+                    tracing::warn!("mouse and keyboard off: {e}");
                     None
                 }
             }
@@ -142,7 +147,7 @@ struct Mouse {
 }
 fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
     static STATE: OnceLock<Mutex<Mouse>> = OnceLock::new();
-    STATE.get_or_init(Default::default).lock().unwrap()
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Sample cursor displacement on the input polling thread, independently of frame delivery.

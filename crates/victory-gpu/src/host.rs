@@ -2787,6 +2787,27 @@ impl CardPlan {
             }
         }
     }
+
+    /// `VICTORY_GPU_RO_CHECK=1`: the compared pieces the card found changed
+    /// are told to [`crate::gpuro::checked`], which counts those in
+    /// GPU-read-only title memory.
+    fn check_gpu_ro(&self, differs: &[u32]) {
+        if !crate::gpuro::check() {
+            return;
+        }
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let title = r.shadow.span().0;
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if lo < hi {
+                    crate::gpuro::checked(title + lo as u64, (hi - lo) as u64, r.declared);
+                }
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -5722,6 +5743,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.check_gpu_ro(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6138,6 +6160,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.check_gpu_ro(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -10649,6 +10672,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             declarers_line(frames);
             crate::shadow::back_line(frames);
+            crate::gpuro::line(frames);
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::dirty::line(frames);
             #[cfg(feature = "diagnostics")]

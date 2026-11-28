@@ -174,7 +174,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. What the
+            // GPU may do there is the title's word for the part
+            // (`VICTORY_GPU_RO_SKIP`: the 174 MiB heap's read-only prefix is
+            // asked for this way).
+            if !base.is_null() {
+                victory_gpu::title_memory_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -239,6 +245,11 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // Whatever was noted of the range before, this is the title's word for
+    // it now (`VICTORY_GPU_RO_SKIP`).
+    if !at.is_null() {
+        victory_gpu::title_memory_gpu_protection(at as usize, size, asked);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -2347,31 +2358,53 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+    } else if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
+        // Joined placeholders are a new reservation: nothing noted of the
+        // parts' GPU protection holds for it (`VICTORY_GPU_RO_SKIP`).
+        victory_gpu::title_memory_gpu_protection(address as usize, size, 0);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualProtect`, only with `VICTORY_GPU_RO_SKIP=1` or
+/// `VICTORY_GPU_RO_CHECK=1` (else the title calls the host's): the call
+/// goes through as it is, and the range's GPU protection is the one asked
+/// for; if the call fails, the range is not taken for read-only any more.
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    // SAFETY: the title's own arguments.
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    victory_gpu::title_memory_gpu_protection(address as usize, size, if ok != 0 { protect } else { 0 });
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
+    let mut exports = vec![
+        crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+        hle_export!(XMemAlloc),
+        hle_export!(XMemFree),
+        hle_export!(XMemAllocDefault),
+        hle_export!(XMemFreeDefault),
+        hle_export!(XMemIsToolsMemAvailable),
+        hle_export!(XMemAllocatePhysicalPages),
+        hle_export!(XMemFreePhysicalPages),
+        hle_export!(XMemMapPhysicalPages),
+        hle_export!(XMemMapPhysicalPagesScatter),
+        hle_export!(XMemVirtualAlloc),
+        hle_export!(XMemVirtualQuery),
+        hle_export!(XMemGetWorkingSetStatistics),
+        hle_export!(XMemTransferMemory),
+    ];
+    // Only then: with both switches off the title's VirtualProtect is the
+    // host's, as before.
+    if victory_gpu::gpu_ro_tracking() {
+        exports.push(crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize });
+    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![
-            crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
-            hle_export!(XMemAlloc),
-            hle_export!(XMemFree),
-            hle_export!(XMemAllocDefault),
-            hle_export!(XMemFreeDefault),
-            hle_export!(XMemIsToolsMemAvailable),
-            hle_export!(XMemAllocatePhysicalPages),
-            hle_export!(XMemFreePhysicalPages),
-            hle_export!(XMemMapPhysicalPages),
-            hle_export!(XMemMapPhysicalPagesScatter),
-            hle_export!(XMemVirtualAlloc),
-            hle_export!(XMemVirtualQuery),
-            hle_export!(XMemGetWorkingSetStatistics),
-            hle_export!(XMemTransferMemory),
-        ],
+        exports,
     }
 }
 

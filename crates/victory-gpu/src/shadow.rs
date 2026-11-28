@@ -3471,6 +3471,33 @@ impl Shadow {
         self.gpu_writes_dirty(list, address, len, false);
     }
 
+    /// [`Shadow::gpu_writes_dirty`] for what shaders may write through an
+    /// unordered-access view (not the destinations of copies, which the
+    /// copy engine writes whatever the page protection): with
+    /// `VICTORY_GPU_RO_SKIP=1` the parts the title asked GPU-read-only
+    /// ([`crate::gpuro`]) are cut out, since the console's shaders cannot
+    /// store there; with `VICTORY_GPU_RO_CHECK=1` they are only counted.
+    /// Both off (the default), it is [`Shadow::gpu_writes_dirty`].
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, tracked: bool) {
+        if !crate::gpuro::tracking() || self.place.is_some() {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        }
+        let len = len.min(self.left(address));
+        let Some(parts) = crate::gpuro::writable(address, len) else {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        };
+        crate::gpuro::clipped(len, parts.iter().map(|&(a, b)| b - a).sum());
+        if !crate::gpuro::skip() {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        }
+        for (a, b) in parts {
+            self.gpu_writes_dirty(list, a, b - a, tracked);
+        }
+    }
+
     /// [`Shadow::gpu_writes`]; `tracked`: `SLOT_DIRTY` records every 64 KiB
     /// page this stage writes, so no full snapshot is kept in `before`
     /// (trustno1 #849 759e189).

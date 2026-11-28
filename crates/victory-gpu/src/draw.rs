@@ -2301,7 +2301,7 @@ impl State {
                 crate::host::wide_write(a, len, pipeline);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(a, len, 1, pipeline);
-                s.gpu_writes_dirty(list, a, len, dirty);
+                s.shader_writes(list, a, len, dirty);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -5405,7 +5405,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::host::wide_write(address, len, 0);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(address, len, 0, DECLARER.get());
-                shadow.gpu_writes_dirty(list, address, len, DIRTY_TRACKED.get());
+                shadow.shader_writes(list, address, len, DIRTY_TRACKED.get());
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

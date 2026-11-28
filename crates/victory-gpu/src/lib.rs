@@ -120,11 +120,15 @@ mod watch;
 mod texback;
 #[cfg(windows)]
 mod wcback;
+#[cfg(windows)]
+mod gpuro;
 
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
 pub use wcback::title_memory_reserved;
+#[cfg(windows)]
+pub use gpuro::{title_memory_gpu_protection, tracking as gpu_ro_tracking};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

@@ -694,11 +694,14 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
-    /// A texture shorter than [`HEAD`] has no head past its end
-    /// ([`heads_meet`]): the next one may start right after it. A view
-    /// at address 0 describes no memory and is not looked at.
     #[default]
     Start,
+    /// As [`Rule::Start`], but a texture shorter than [`HEAD`] has no head
+    /// past its end ([`heads_meet`]): the next one may start right after
+    /// it. A view at address 0 describes no memory and is not looked at.
+    /// `VICTORY_STALE_TEXTURES=heads` (trustno1 #1264; far buildings'
+    /// 256-byte colour tables, back to back, made one another null).
+    Heads,
     /// Whenever their spans at full size overlap (the rule until run
     /// 188, where it made null the slots of textures packed as above:
     /// each view written took its neighbours out of the queue and off the
@@ -765,13 +768,18 @@ impl Spans {
         // A view at address 0 describes no memory (the title writes views of
         // nothing, each with its own size): nothing can be there with it,
         // and it takes no other view's place.
-        if end <= start || start == 0 {
+        let rule = self.rule;
+        if end <= start || (start == 0 && rule == Rule::Heads) {
             return Vec::new();
         }
-        let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
+                .by_start
+                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .map(|(at, _)| *at)
+                .collect(),
+            Rule::Heads => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .filter(|&(&at, span)| heads_meet(at, span.0, start, end))
@@ -960,12 +968,13 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
-/// until run 188.
+/// until run 188; `VICTORY_STALE_TEXTURES=heads`: [`Rule::Heads`].
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("heads") => Rule::Heads,
         _ => Rule::Start,
     })
 }
@@ -6571,8 +6580,7 @@ mod tests {
     /// another lies still takes its place.
     #[test]
     fn small_neighbours_stay() {
-        let mut spans = Spans::default();
-        assert_eq!(spans.rule, Rule::Start);
+        let mut spans = Spans { rule: Rule::Heads, ..Default::default() };
         let at = 0xc_042b_e000u64;
         let table = |from: u64| (at + from, at + from + 0x100);
         let (a, b, c) = (table(0), table(0x100), table(0xa00));
@@ -6599,7 +6607,7 @@ mod tests {
     /// (108,157 of a run's 139,485 stale views were these).
     #[test]
     fn views_of_no_memory_take_no_place() {
-        let mut spans = Spans::default();
+        let mut spans = Spans { rule: Rule::Heads, ..Default::default() };
         assert!(spans.note(11_680, 0, 0x1000, true).is_empty());
         assert!(spans.note(11_681, 0, 0x4000, true).is_empty());
         assert!(spans.note(11_682, 0, 0xc0_0000, true).is_empty());

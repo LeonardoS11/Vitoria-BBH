@@ -375,8 +375,8 @@ mod tests {
         assert_eq!(b.foot.axes[0], [2]);
         assert!(b.foot.buttons.contains(&(b'F', Y)));
         assert!(parse("RT=NotAKey").is_err());
-        // Space jumps (A), Shift is on X.
-        assert!(b.foot.buttons.contains(&(32, A)) && b.foot.buttons.contains(&(16, X)));
+        // Space jumps (A), Shift runs (LS), Ctrl is on X (the user's test of k2).
+        assert!(b.foot.buttons.contains(&(32, A)) && b.foot.buttons.contains(&(16, LEFT_STICK)) && b.foot.buttons.contains(&(17, X)));
         // In a vehicle W and S are the triggers and no longer the stick; A and D still steer.
         let v = b.vehicle.as_ref().unwrap();
         let w = v.pad(|k| k == b'W', [0.0; 2]);
@@ -384,7 +384,8 @@ mod tests {
         let s = v.pad(|k| k == b'S', [0.0; 2]);
         assert_eq!((s.right_trigger, s.left_trigger, s.left_y), (0.0, 1.0, 0.0));
         assert_eq!(v.pad(|k| k == b'D', [0.0; 2]).left_x, 1.0);
-        // The left mouse button no longer accelerates there.
+        // The left mouse button no longer accelerates there: it is RB, which shoots from a vehicle.
+        assert_eq!(v.pad(|k| k == 1, [0.0; 2]).buttons, RIGHT_SHOULDER);
         assert_eq!(v.pad(|k| k == 1, [0.0; 2]).right_trigger, 0.0);
         // On foot nothing changed: W walks, the left button is RT.
         let w = b.foot.pad(|k| k == b'W', [0.0; 2]);

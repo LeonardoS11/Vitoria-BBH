@@ -24,9 +24,11 @@ Cada aba tem um botão grande embaixo, que faz a ação principal dela. O botão
 
 Abre o jogo **sem rede**. Neste modo o jogo não fala com nenhum servidor de jogo.
 
-**Dentro do kit**, a versão do jogo e as configurações vêm prontas, escolhidas por quem organiza os testes para combinar com cada placa. O kit baixa essa versão, confere se ela é a original (hash e assinatura) e abre o jogo. Ao fechar, ele manda o registro da sessão para o servidor de testes do projeto, sem nenhum arquivo seu. Se uma medição estiver rodando, o jogo abre quando ela terminar (até uns 6 minutos).
+A **versão do jogo** é escolhida por quem organiza os testes. O kit baixa essa versão, confere se ela é a original (hash e assinatura) e abre o jogo. Ao fechar, ele manda o registro da sessão para o servidor de testes do projeto, sem nenhum arquivo seu. Se uma medição estiver rodando, o jogo abre quando ela terminar (até uns 6 minutos).
 
-**No PC de quem organiza os testes**, a aba mostra estas opções:
+Na primeira vez, o launcher pergunta ao kit quais opções este PC e esta versão aceitam. Isso leva alguns segundos. As opções começam com as recomendadas para essa versão, e as que você escolher ficam guardadas para a próxima vez.
+
+As opções da aba:
 
 | Opção | O que faz | Para qual placa |
 |---|---|---|
@@ -38,10 +40,20 @@ Abre o jogo **sem rede**. Neste modo o jogo não fala com nenhum servidor de jog
 | Ray tracing | Reflexos e luz mais realistas, bem mais pesado. | Placas fortes |
 | Gerar quadros 2x | Cria um quadro extra entre cada dois: a imagem fica mais fluida, mas o controle segue no fps real. Só funciona com DLSS ligado. | RTX 40/50 (o da NVIDIA) ou outras RTX (o FSR 3 da AMD, com o componente da AMD) |
 | Mostrar fps real × gerado | Mostra no título da janela quanto do fps é real e quanto é gerado. | Junto com "Gerar quadros" |
-| Versão: Jogável ou Com DLSS | A Jogável é a mais testada. A Com DLSS é experimental e é escolhida sozinha quando você pede DLSS. Quando houver uma versão única, com tudo junto, essa escolha some. | — |
 | Som ligado | Desligado, o jogo abre mudo. | — |
 
-Quando uma opção não serve para a sua placa, ela fica cinza com o motivo escrito embaixo. Quando falta só um componente, o motivo vira um link para a aba **Componentes opcionais**.
+Quando uma opção não serve para a sua placa ou para a versão do jogo, ela fica cinza com o motivo escrito embaixo. Quando falta só um componente, o motivo vira um link para a aba **Componentes opcionais**. Uma sugestão de perfil (Series S ou X) aparece conforme a memória de vídeo e a RAM do PC, mas o launcher nunca troca sozinho.
+
+Se a pasta de trabalho do kit estiver num HD (disco mecânico), aparece um aviso: o jogo carrega bem mais devagar e trava mais. Se puder, use um SSD.
+
+### Preparar o jogo
+
+No alto da aba aparece se o jogo já está preparado para a versão atual. Preparar traduz os shaders do jogo antes de jogar, para a primeira partida travar menos. Se você já jogou neste PC, também aquece o que as suas partidas usaram.
+
+- Leva alguns minutos e usa bastante o processador. Fica em segundo plano: você pode fechar a janela de preparo.
+- **Pausar** e **Continuar** não perdem o que já foi feito.
+- Quando a versão do jogo muda, aparece "a versão mudou: prepare de novo".
+- O **Jogar** do kit também prepara sozinho antes de abrir o jogo, se faltar.
 
 ## Aba Entrar na fila de testes
 

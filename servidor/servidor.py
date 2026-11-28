@@ -426,7 +426,8 @@ def validar_jogavel(j, dados):
             "descricao": limpar_descricao(j.get("descricao"))}
 
 
-ACOES_PREPARAR = {"streamline", "fidelityfx"}   # streamline: baixa o Streamline SDK oficial da NVIDIA (preparar-streamline.ps1 do kit)
+ACOES_PREPARAR = {"streamline", "fidelityfx"}
+ROTEIROS = {"cidade-andar"}   # kit 19: roteiros de teclas da lista fechada do comum.ps1 (o servidor só escolhe o nome)   # streamline: baixa o Streamline SDK oficial da NVIDIA (preparar-streamline.ps1 do kit)
 
 
 def validar_tarefa(t, dados):
@@ -451,6 +452,8 @@ def validar_tarefa(t, dados):
             raise ValueError("tarefa aberta não escolhe máquinas")
         if any(str(k).endswith("_DIR") for k in (t.get("env") or {})):
             raise ValueError("tarefa aberta não aceita variáveis *_DIR")
+        if t.get("save") or t.get("roteiro"):
+            raise ValueError("tarefa aberta não aceita save próprio nem roteiro (só a cena padrão)")
     if tipo == "log":
         de = str(t.get("de", ""))
         if not re.match(r"^[A-Za-z0-9._-]{1,120}$", de) or not f.get("maquinas"):
@@ -509,6 +512,11 @@ def validar_tarefa(t, dados):
     if not 1 <= rep <= 50:
         raise ValueError("repetições inválidas")
     extra = {"aberta": True} if aberta else {}
+    roteiro = str(t.get("roteiro") or "")
+    if roteiro:
+        if roteiro not in ROTEIROS:
+            raise ValueError("roteiro desconhecido (conhecidos: %s)" % ", ".join(sorted(ROTEIROS)))
+        extra["roteiro"] = roteiro
     if t.get("linhas_chave"):
         extra["linhas_chave"] = validar_chaves(t["linhas_chave"])   # lista própria da tarefa; senão vale a do servidor
     return {**extra,"tipo": "medir", "nome": nome, "exe": exe, "exe_assinatura": str(t.get("exe_assinatura", ""))[:1024],
@@ -715,6 +723,8 @@ class Pedido(BaseHTTPRequestHandler):
                         continue      # só o kit 13 sabe preparar o Streamline e apontar o VICTORY_STREAMLINE_DIR
                     if ((t.get("tipo") == "preparar" and t.get("acao") == "fidelityfx") or (t.get("env") or {}).get("VICTORY_FIDELITYFX_DIR")) and int((info or {}).get("kit") or 0) < 17:
                         continue      # só o kit 17 sabe preparar o FidelityFX e apontar o VICTORY_FIDELITYFX_DIR
+                    if t.get("roteiro") and int((info or {}).get("kit") or 0) < 19:
+                        continue      # só o kit 19 conhece os roteiros de teclas
                     pr = progresso(t, nome)
                     if pr["validas"] >= t["repeticoes"] or pr["falhas"] >= MAX_FALHAS:
                         continue

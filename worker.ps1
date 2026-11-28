@@ -23,7 +23,17 @@ param(
     [ValidateSet('', 'estado', 'ligar', 'desligar', 'parar-agora', 'abrir')][string]$Agente = '',  # kit 17: controle do agente para o launcher (imprime 1 linha JSON); abrir = kit 18
     [switch]$Componentes,          # kit 18: estado do Streamline/FidelityFX baixados nesta máquina (1 linha JSON, sem rede)
     [ValidateSet('', 'streamline', 'fidelityfx')][string]$Baixar = '',   # kit 18: baixa por clique no launcher (mesmo script fixo do preparar)
-    [switch]$AceitoLicenca         # obrigatório com -Baixar: a pessoa aceitou a licença do fabricante na tela do launcher
+    [switch]$AceitoLicenca,        # obrigatório com -Baixar: a pessoa aceitou a licença do fabricante na tela do launcher
+    # Kit 20: opções do Jogar escolhidas no launcher (lista fechada; '' = o que a jogável do servidor define)
+    [switch]$JogarOpcoes,          # 1 linha JSON: o que este PC/exe aceita (o launcher habilita/desabilita a tela)
+    [ValidateSet('', 'S', 'X')][string]$Perfil = '',
+    [ValidateSet('', '0', '1')][string]$RT = '',
+    [ValidateSet('', 'propria', 'cheia', 'quality', 'balanced', 'performance')][string]$Upscaling = '',
+    [ValidateSet('', 'off', 'nvidia', 'fsr')][string]$FG = '',
+    [ValidateSet('', '0', '1')][string]$FGDebug = '',
+    [ValidateSet('', '0', '1')][string]$Som = '',
+    [ValidateSet('', '0', '1')][string]$Mnk = '',
+    [ValidateSet('', 'estado', 'iniciar', 'pausar', 'executar')][string]$PrepararJogo = ''   # kit 20: "Preparar o jogo" (shaders + warm --used) pelo launcher
 )
 if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.json' }
 $arquivoParar = Join-Path $PSScriptRoot 'PARAR'
@@ -67,6 +77,93 @@ function Get-EstadoAgente {
     }
     return $e
 }
+# ---------------------------------------------------------------------------------------------
+# Kit 20: -PrepararJogo estado|pausar sem carregar o comum.ps1 e sem rede (o launcher chama a cada 1-2 s).
+# PREPARANDO.json = {pid, etapa, inicio, fim, erro, pausado}; o progresso vem dos logs da etapa.
+# ---------------------------------------------------------------------------------------------
+$arquivoPreparo = Join-Path $PSScriptRoot 'PREPARANDO.json'
+function Read-JsonLeve([string]$Arq) { try { return (Get-Content -LiteralPath $Arq -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json) } catch { return $null } }
+function Get-FimArquivo([string]$Arq, [int]$Bytes = 65536) {
+    try {
+        $fs = New-Object IO.FileStream($Arq, 'Open', 'Read', 'ReadWrite, Delete')
+        try { if ($fs.Length -gt $Bytes) { [void]$fs.Seek(-$Bytes, 'End') }; $b = New-Object byte[] ([Math]::Min($Bytes, $fs.Length)); [void]$fs.Read($b, 0, $b.Length); return [Text.Encoding]::UTF8.GetString($b) } finally { $fs.Dispose() }
+    } catch { return '' }
+}
+function Get-EstadoPreparo {
+    $kit = 0
+    foreach ($l in [IO.File]::ReadLines((Join-Path $PSScriptRoot 'comum.ps1'))) { if ($l -match '^\$script:KitVersao\s*=\s*(\d+)') { $kit = [int]$Matches[1]; break } }
+    $e = [ordered]@{ kit = $kit; disponivel = $false; porque = ''; nome = ''; exe_sha = ''; preparado = $false; quando = ''; mudou = $false; historico = $false
+                     rodando = $false; etapa = ''; feitos = 0; total = 0; seg = 0; erro = '' }
+    $c = Read-JsonLeve $Config
+    if (-not ($c -and $c.trabalho -and $c.jogo -and (Test-Path -LiteralPath (Join-Path ([string]$c.jogo) 'game_scarlett_master.exe')))) { $e.porque = 'o kit ainda não tem as pastas do jogo e de trabalho'; return $e }
+    if (-not ($c.token -or $c.aberto)) { $e.porque = 'entre na fila de testes (ou use um convite) antes: a versão para jogar vem do servidor'; return $e }
+    $e.disponivel = $true
+    $base = Join-Path ([string]$c.trabalho) 'jogar'
+    $ja = Read-JsonLeve (Join-Path $base 'jogavel-atual.json')
+    $marcas = @(Get-ChildItem -LiteralPath $base -Filter 'shaders-*.ok' -ErrorAction SilentlyContinue)
+    if ($ja -and ([string]$ja.exe) -match '^[0-9a-f]{64}$') {
+        $e.nome = [string]$ja.nome; $e.exe_sha = [string]$ja.exe
+        $m = Join-Path $base "shaders-$($ja.exe.Substring(0, 16)).ok"
+        if (Test-Path -LiteralPath $m) { $e.preparado = $true; try { $e.quando = ([IO.File]::ReadAllText($m)).Trim() } catch {} }
+        elseif ($marcas.Count) { $e.mudou = $true }
+    }
+    $e.historico = Test-Path -LiteralPath (Join-Path $base 'cache\pipelines\known-pipelines.bin')
+    $p = Read-JsonLeve $arquivoPreparo
+    if ($p) {
+        $vivo = ([int]$p.pid -gt 0 -and [bool](Get-Process -Id ([int]$p.pid) -ErrorAction SilentlyContinue) -and -not $p.fim)
+        if ($vivo) {
+            $e.rodando = $true; $e.etapa = [string]$p.etapa
+            $txt = (Get-FimArquivo (Join-Path $base "preparo-$($p.etapa).txt")) + "`n" + (Get-FimArquivo (Join-Path $base "preparo-$($p.etapa).txt.out"))
+            if ($p.etapa -eq 'shaders') {
+                $mm = [regex]::Matches($txt, '(\d+) shaders in the cache, (\d+(?:\.\d+)?) s'); if ($mm.Count) { $e.feitos = [int]$mm[$mm.Count - 1].Groups[1].Value; $e.seg = [int][double]$mm[$mm.Count - 1].Groups[2].Value }
+                $e.total = [int]$p.total_shaders
+            } elseif ($p.etapa -eq 'warm') {
+                $mt = [regex]::Matches($txt, '(\d+) to make'); if ($mt.Count) { $e.total = [int]$mt[$mt.Count - 1].Groups[1].Value }
+                $mm = [regex]::Matches($txt, '(\d+) of (\d+), (\d+(?:\.\d+)?) s'); if ($mm.Count) { $g = $mm[$mm.Count - 1].Groups; $e.feitos = [int]$g[1].Value; $e.total = [int]$g[2].Value; $e.seg = [int][double]$g[3].Value }
+            }
+        } elseif ($p.erro) { $e.erro = [string]$p.erro }
+    }
+    return $e
+}
+function Stop-Preparo {
+    $p = Read-JsonLeve $arquivoPreparo
+    if (-not $p -or [int]$p.pid -le 0 -or $p.fim) { return $false }
+    if (-not (Get-Process -Id ([int]$p.pid) -ErrorAction SilentlyContinue)) { return $false }
+    & cmd.exe /c "taskkill /PID $([int]$p.pid) /T /F >nul 2>&1"   # o cache fica; continuar = iniciar de novo (o warm retoma)
+    $pj = Join-Path $PSScriptRoot 'JOGANDO'
+    try { if (([IO.File]::ReadAllText($pj)).Trim() -eq [string]$p.pid) { Remove-Item -LiteralPath $pj -Force } } catch {}
+    try { [IO.File]::WriteAllText($arquivoPreparo, (ConvertTo-Json -Compress -InputObject ([pscustomobject][ordered]@{ pid = [int]$p.pid; etapa = [string]$p.etapa; inicio = [string]$p.inicio; fim = (Get-Date).ToString('s'); erro = ''; pausado = $true; total_shaders = [int]$p.total_shaders })), (New-Object Text.UTF8Encoding($false))) } catch {}
+    return $true
+}
+if ($PrepararJogo -in @('estado', 'pausar', 'iniciar')) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
+    $codP = 0
+    if ($PrepararJogo -eq 'pausar') { [void](Stop-Preparo) }
+    if ($PrepararJogo -eq 'iniciar') {
+        $e = Get-EstadoPreparo
+        $c = Read-JsonLeve $Config
+        $ocupado = $false
+        $pj = Join-Path $PSScriptRoot 'JOGANDO'
+        if (Test-Path -LiteralPath $pj) { $n = 0; try { [void][int]::TryParse(([IO.File]::ReadAllText($pj)).Trim(), [ref]$n) } catch {}; if ($n -gt 0 -and (Get-Process -Id $n -ErrorAction SilentlyContinue)) { $ocupado = $true } }
+        if (-not $ocupado -and $c -and $c.trabalho) {
+            $raiz = [IO.Path]::GetFullPath((Join-Path ([string]$c.trabalho) 'exes')).TrimEnd('\') + '\'
+            $nomeE = [IO.Path]::GetFileNameWithoutExtension($(if ($c.exe_nome) { [string]$c.exe_nome } else { 'victory.exe' }))
+            foreach ($q in @(Get-Process -Name $nomeE -ErrorAction SilentlyContinue)) { $cp = $null; try { $cp = $q.Path } catch {}; if ($cp -and $cp.StartsWith($raiz, [StringComparison]::OrdinalIgnoreCase)) { $ocupado = $true } }
+        }
+        if (-not $e.disponivel) { $codP = 3 }
+        elseif ($e.rodando) { $codP = 5 }
+        elseif ($ocupado) { $codP = 4 }
+        else {
+            Remove-Item -LiteralPath $arquivoPreparo -Force -ErrorAction SilentlyContinue
+            $aw = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'worker.ps1')`"", '-Config', "`"$Config`"", '-PrepararJogo', 'executar')
+            Start-Process -FilePath powershell.exe -ArgumentList $aw -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
+            for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $arquivoPreparo); $i++) { Start-Sleep -Milliseconds 250 }
+        }
+    }
+    [Console]::Out.WriteLine(([pscustomobject](Get-EstadoPreparo) | ConvertTo-Json -Compress))
+    exit $codP
+}
+
 if ($Agente -eq 'abrir') {
     # Kit 18: entrar na fila SEM convite (o launcher já mostrou a tela de privacidade e a pessoa aceitou).
     # Grava as pastas (se vierem) e "aberto" no config.json; o agente pede o token ao servidor sozinho e segue como ligar.
@@ -161,14 +258,99 @@ if ($Componentes -or $Baixar) {
     exit $(if ($rb.codigo -eq 0) { 0 } else { 1 })
 }
 
+# Kit 20: "Preparar o jogo" (rodado em segundo plano pelo -PrepararJogo iniciar). Mesmo cache e mesmas marcas do Jogar.
+if ($PrepararJogo -eq 'executar') {
+    $script:ArquivoPreparo = $arquivoPreparo
+    $estadoP = [ordered]@{ pid = $PID; etapa = 'iniciando'; inicio = (Get-Date).ToString('s'); fim = ''; erro = ''; pausado = $false; total_shaders = 0 }
+    $gravaP = { [IO.File]::WriteAllText($arquivoPreparo, (ConvertTo-Json -Compress -InputObject ([pscustomobject]$estadoP)), $script:Utf8SemBom) }
+    & $gravaP
+    if (Test-Jogando) { $estadoP.fim = (Get-Date).ToString('s'); $estadoP.erro = 'o jogo está aberto: feche-o antes de preparar'; & $gravaP; exit 4 }
+    [IO.File]::WriteAllText($script:ArquivoJogando, [string]$PID)   # as medições esperam (mesma trava do Jogar)
+    try {
+        $cc = Read-Json $Config
+        if (-not ($cc -and ($cc.token -or $cc.aberto))) { throw 'entre na fila de testes (ou use um convite) antes de preparar' }
+        if (-not $cc.jogo_incompleta_aceita -and -not (Test-PastaJogo ([string]$cc.jogo)).ok) { throw 'a pasta do jogo está incompleta: abra o iniciar.cmd para escolher a pasta certa' }   # (o Get-KitConfig perguntaria, e esta janela é oculta)
+        $cfg = Get-KitConfig -Arquivo $Config
+        if (-not $cfg.token) { throw 'esta máquina ainda não tem o código do servidor: entre na fila de testes primeiro' }
+        Initialize-Limpeza $cfg
+        $jv = Get-JogavelValidada $cfg
+        $cache = Initialize-CacheJogar $cfg
+        $base = Join-Path $cfg.trabalho 'jogar'; $exec = Join-Path $cfg.trabalho 'exec'
+        Get-ChildItem env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        $env:VICTORY_GAME_DIR = $cfg.jogo; $env:VICTORY_CACHE_DIR = $cache   # ambiente limpo: só jogo e cache
+        $marca = Join-Path $base "shaders-$($jv.t.exe.Substring(0, 16)).ok"
+        if (-not (Test-Path -LiteralPath $marca)) {
+            $velho = Get-ChildItem -LiteralPath $base -Filter 'preparo-shaders.total' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($velho) { $estadoP.total_shaders = [int]([IO.File]::ReadAllText($velho.FullName)).Trim() } else { $estadoP.total_shaders = 25787 }
+            $estadoP.etapa = 'shaders'; & $gravaP
+            $c = Invoke-PreCarga $jv.exe @('shaders', "`"$($cfg.jogo)`"") $exec (Join-Path $base 'preparo-shaders.txt') 3600
+            if ($c -ne 0) { throw "a tradução de shaders terminou com o código $c" }
+            $txt = ''; foreach ($f in 'preparo-shaders.txt', 'preparo-shaders.txt.out') { $a = Join-Path $base $f; if (Test-Path -LiteralPath $a) { $txt += [IO.File]::ReadAllText($a) } }
+            $mm = [regex]::Matches($txt, '(\d+) shaders in the cache'); if ($mm.Count) { [IO.File]::WriteAllText((Join-Path $base 'preparo-shaders.total'), $mm[$mm.Count - 1].Groups[1].Value) }
+            [IO.File]::WriteAllText($marca, (Get-Date).ToString('s'))
+        }
+        $livro = Join-Path $cache 'pipelines\known-pipelines.bin'
+        if ((Test-Path -LiteralPath $livro) -and (Get-Item -LiteralPath $livro).Length -gt 0) {
+            $estadoP.etapa = 'warm'; & $gravaP
+            $c = Invoke-PreCarga $jv.exe @('warm', '--used') $exec (Join-Path $base 'preparo-warm.txt') 1800
+            if ($c -ne 0) { throw "o aquecimento das pipelines terminou com o código $c" }
+        }
+        $estadoP.etapa = ''; $estadoP.fim = (Get-Date).ToString('s'); & $gravaP
+        exit 0
+    } catch {
+        $estadoP.fim = (Get-Date).ToString('s'); $estadoP.erro = (Limit-Texto (Clear-Texto $_.Exception.Message) 200); & $gravaP
+        exit 1
+    } finally {
+        Get-ChildItem env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        try { if (([IO.File]::ReadAllText($script:ArquivoJogando)).Trim() -eq [string]$PID) { Remove-Item -LiteralPath $script:ArquivoJogando -Force } } catch {}
+    }
+}
+
+# Kit 20: o que este PC/exe aceita nas opções do Jogar (o launcher monta a tela com isto). Baixa a jogável se faltar.
+if ($JogarOpcoes) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
+    $cc = Read-Json $Config
+    $saida = [ordered]@{ configurado = [bool]($cc -and $cc.trabalho -and $cc.jogo -and $cc.token) }
+    if ($saida.configurado) {
+        try {
+            if (-not $cc.jogo_incompleta_aceita -and -not (Test-PastaJogo ([string]$cc.jogo)).ok) { throw 'a pasta do jogo está incompleta: abra o iniciar.cmd para escolher a pasta certa' }
+            $cfg = Get-KitConfig -Arquivo $Config
+            Initialize-Limpeza $cfg
+            $jv = Get-JogavelValidada $cfg
+            $s = Get-SuporteJogar $cfg $jv.exe $jv.j
+            $saida.exe = [ordered]@{ nome = [string]$jv.j.nome; sha = $jv.t.exe; perfil = $jv.t.perfil }
+            $saida.opcoes = [ordered]@{
+                perfil = [ordered]@{ valores = @('S', 'X'); ok = $true }
+                rt = [ordered]@{ ok = $true }
+                upscaling = [ordered]@{ valores = @('propria', 'cheia', 'quality', 'balanced', 'performance'); dlss_ok = $s.dlss; porque = $s.dlss_porque }
+                fg = [ordered]@{ valores = @('off', 'nvidia', 'fsr'); nvidia_ok = $s.fg_nvidia; fsr_ok = $s.fsr; porque = $(if (-not $s.fg_nvidia) { $s.fg_nvidia_porque } else { $s.fsr_porque }) }
+                fgdebug = [ordered]@{ ok = $true }; som = [ordered]@{ ok = $true }
+                mnk = [ordered]@{ ok = $s.mnk; porque = $s.mnk_porque } }
+            # Escolhas iniciais = o que a receita da jogável já faz (mesmos nomes dos parâmetros do -Jogar).
+            $ev = $jv.t.env
+            $saida.padrao = [ordered]@{
+                Perfil = ([string]$jv.t.perfil).ToUpperInvariant()
+                RT = $(if ([string]$ev['VICTORY_SKIP_PIPELINES'] -eq 'none') { '1' } else { '0' })
+                Upscaling = $(if ($ev.Contains('VICTORY_DLSS')) { [string]$ev['VICTORY_DLSS'] } elseif ($ev.Contains('VICTORY_RENDER_SCALE')) { 'propria' } else { 'cheia' })
+                FG = $(if ([string]$ev['VICTORY_FRAMEGEN'] -eq '1') { $(if ([string]$ev['VICTORY_FSR_FRAMEGEN'] -eq '1') { 'fsr' } else { 'nvidia' }) } else { 'off' })
+                FGDebug = $(if ([string]$ev['VICTORY_FG_DEBUG'] -eq '0') { '0' } else { '1' })
+                Som = '1'; Mnk = '0' }
+            $td = Get-TipoDisco $cfg.trabalho
+            $saida.disco = [ordered]@{ tipo = $td; hdd = [bool]($td -match 'HDD'); aviso = $(if ($td -match 'HDD') { 'a pasta de trabalho (cache de shaders) está num HD: o jogo carrega bem mais devagar; prefira um SSD/NVMe' } else { '' }) }
+        } catch { $saida.erro = (Limit-Texto (Clear-Texto $_.Exception.Message) 200) }
+    }
+    [Console]::Out.WriteLine(([pscustomobject]$saida | ConvertTo-Json -Compress -Depth 5)); exit 0
+}
+
 if ($Jogar) {
     # Não pega a exclusão do kit (o trabalhador pode estar aberto): só a trava JOGANDO, que o pausa.
     # Não mexe no PARAR: ele é do agente (um pedido de parada pendente continua valendo).
+    if (Stop-Preparo) { Write-Host 'Preparo do jogo pausado para abrir o jogo (o que já foi feito fica no cache).' -ForegroundColor Yellow }   # kit 20
     if (Test-Jogando) { Write-Host 'O jogo já está aberto por outra janela do kit.' -ForegroundColor Yellow; exit 2 }
     try {
         $cfg = Get-KitConfig -Arquivo $Config -Convite $Convite -Jogo $Jogo -Trabalho $Trabalho
         Initialize-Limpeza $cfg
-        Invoke-Jogar $cfg -Online:$Online -NomeOnline $NomeOnline
+        Invoke-Jogar $cfg -Online:$Online -NomeOnline $NomeOnline -Opcoes @{ Perfil = $Perfil; RT = $RT; Upscaling = $Upscaling; FG = $FG; FGDebug = $FGDebug; Som = $Som; Mnk = $Mnk }
         exit 0
     } catch {
         Write-Kit "ERRO: $($_.Exception.Message)" 'Red'
@@ -354,7 +536,7 @@ try {
         try {
             $t = ConvertTo-TarefaValida $bruta
             # Kit 18: máquina aberta só roda medição padrão (o servidor já filtra; aqui é a segunda trava).
-            if ($cfg.classe -eq 'aberta' -and ($t.tipo -ne 'medir' -or @($t.env.Keys | Where-Object { $_ -like '*_DIR' }).Count)) { throw "tarefa '$($t.tipo)' não é permitida para máquina sem convite" }
+            if ($cfg.classe -eq 'aberta' -and ($t.tipo -ne 'medir' -or @($t.env.Keys | Where-Object { $_ -like '*_DIR' }).Count -or $t.save -or $t.roteiro)) { throw "tarefa '$($t.tipo)' não é permitida para máquina sem convite" }
         }
         catch {
             Write-Kit "Tarefa recusada: $($_.Exception.Message)" 'Red'

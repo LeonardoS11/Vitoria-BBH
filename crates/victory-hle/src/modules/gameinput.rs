@@ -1249,12 +1249,13 @@ mod host {
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
+    /// time), with or without focus; `w<seconds>` counts from the world's
+    /// first frame instead (`victory_gpu::frame::world_since`). A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back` (`Backspace`), `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8, bool)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
@@ -1275,20 +1276,31 @@ mod host {
                         return None;
                     }
                 };
+                // `w<s>`: counted from the world's first frame
+                // (`victory_gpu::frame::world_since`), which load times do not move.
+                let (world, at) = match at.trim().strip_prefix('w') {
+                    Some(rest) => (true, rest),
+                    None => (false, at),
+                };
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),
                     None => (time(at)?, time(at)? + Duration::from_millis(200)),
                 };
-                Some((from, to, vk))
+                Some((from, to, vk, world))
             });
             (Instant::now(), keys.collect())
         });
-        let (start, keys) = &*SCRIPT;
+        let (start, keys): &(Instant, Vec<(Duration, Duration, u8, bool)>) = &SCRIPT;
         let now = start.elapsed();
+        let world = victory_gpu::frame::world_since();
         keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
+            .filter(|&&(from, to, _, w)| match (w, world) {
+                (false, _) => (from..to).contains(&now),
+                (true, Some(since)) => (from..to).contains(&since),
+                (true, None) => false,
+            })
+            .map(|&(_, _, vk, _)| vk)
             .collect()
     }
 

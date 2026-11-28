@@ -118,6 +118,37 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// When the world was first drawn: the first of three frames in a row with
+/// at least 1500 draws each (menus and loading screens draw tens). For
+/// scripted keys counted from the world (`VICTORY_KEYS` entries `w<s>`),
+/// which load times do not shift.
+static WORLD: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Time since the world was first drawn ([`WORLD`]), if it has been.
+pub fn world_since() -> Option<Duration> {
+    WORLD.get().map(|t| t.elapsed())
+}
+
+/// At a frame's beginning: notes the world's first frame.
+fn note_world() {
+    use std::sync::atomic::AtomicU32;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static IN_A_ROW: AtomicU32 = AtomicU32::new(0);
+    if WORLD.get().is_some() {
+        return;
+    }
+    let drawn = crate::draw::drawn();
+    let frame_draws = drawn.saturating_sub(LAST.swap(drawn, Ordering::Relaxed));
+    if frame_draws >= 1500 {
+        if IN_A_ROW.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+            let _ = WORLD.set(std::time::Instant::now());
+            tracing::info!(frame = current(), "the world is drawn: scripted keys `w<s>` count from now");
+        }
+    } else {
+        IN_A_ROW.store(0, Ordering::Relaxed);
+    }
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {
@@ -208,6 +239,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        note_world();
         pace::begun();
         issued(frame);
         if !token.is_null() {

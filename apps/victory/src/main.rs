@@ -145,7 +145,8 @@ enum Command {
     /// Decode the title's precompiled pipeline cache (in `shaders.rpf`)
     /// offline and write each record's key as the runtime names the
     /// pipeline (state text, shader hashes, title pipeline key) to a file
-    /// outside the repository; with --book, set a recorded book beside it.
+    /// outside the repository; with --book, set a recorded book beside it;
+    /// with --seed, write them into the book for `victory warm` to make.
     #[cfg(windows)]
     PipelineCache {
         /// The game folder (or its `shaders.rpf`).
@@ -156,6 +157,13 @@ enum Command {
         /// A `known-pipelines.bin` (or its folder) to compare with.
         #[arg(long)]
         book: Option<PathBuf>,
+        /// Write the records decoded whole into the book (as runs with
+        /// `VICTORY_PIPELINE_BOOK=1` write the pipelines the title creates),
+        /// for `victory warm` to make: into the given folder (or the folder
+        /// of the given `known-pipelines.bin`), by default the cache's
+        /// `pipelines` folder. Refused while victory runs.
+        #[arg(long, value_name = "BOOK", num_args = 0..=1)]
+        seed: Option<Option<PathBuf>>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -259,8 +267,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::PipelineCache { game, out, book } => {
-            pipeline_cache::run(game, pipeline_cache::Options { out, book })
+        Command::PipelineCache { game, out, book, seed } => {
+            pipeline_cache::run(game, pipeline_cache::Options { out, book, seed })
         }
         Command::Run {
             exe,
@@ -323,4 +331,23 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_takes_an_optional_book() {
+        let seed = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+            Command::PipelineCache { seed, .. } => seed,
+            _ => unreachable!(),
+        };
+        assert_eq!(seed(&["victory", "pipeline-cache", "shaders.rpf"]), None);
+        assert_eq!(seed(&["victory", "pipeline-cache", "shaders.rpf", "--seed"]), Some(None));
+        assert_eq!(
+            seed(&["victory", "pipeline-cache", "--seed", "book", "shaders.rpf"]),
+            Some(Some(PathBuf::from("book")))
+        );
+    }
 }

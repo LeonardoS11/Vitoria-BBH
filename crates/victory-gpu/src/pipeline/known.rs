@@ -298,7 +298,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
 }
 
 #[allow(clippy::type_complexity)]
-fn parse(
+pub(super) fn parse(
     entry: &[u8],
     read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {

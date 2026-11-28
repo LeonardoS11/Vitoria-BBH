@@ -3,10 +3,16 @@
 //! offline, each record named the way the runtime names the pipeline the
 //! title creates from a stream instead (state text and shader hashes, and
 //! the title pipeline key made of them), optionally set beside the
-//! pipelines a run wrote down (`known-pipelines.bin`). It makes a D3D12
+//! pipelines a run wrote down (`known-pipelines.bin`), or written into the
+//! book (--seed) for `victory warm` to make before a run. It makes a D3D12
 //! device (but no pipelines) to ask what formats it renders to, as the
-//! runtime does: keys are per adapter. The files written hold the
-//! title's state and shader hashes: they must stay outside the repository.
+//! runtime does: keys are per adapter. The files written hold the title's
+//! state and shader hashes: they must stay outside the repository.
+//!
+//! Nothing here changes the runtime: the console device's
+//! `DeserializeGraphicsPipelineStateX` / `DeserializeComputePipelineStateX`
+//! (0x1c8 / 0x218) still return `E_NOTIMPL`, the title then creates the
+//! pipeline from its stream, and that creation finds it already made.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -30,6 +36,8 @@ struct Record {
     kind: &'static str,
     shaders: Vec<(&'static str, [u8; 32])>,
     state: Option<pre::StateText>,
+    /// The decoded state, for seeding.
+    desc: Option<pso_state::GraphicsDesc>,
     /// Which of how many choices of containers this is (where stages name
     /// digests that more than one container of the archive has).
     variant: Option<(usize, usize)>,
@@ -187,6 +195,7 @@ fn graphics(
         kind: "graphics ?",
         shaders: Vec::new(),
         state: None,
+        desc: None,
         failed: Vec::new(),
         variant: None,
     };
@@ -221,6 +230,7 @@ fn graphics(
                         .push("state: formats disagree with SX_PS_DOWNCONVERT".into());
                 }
                 r.state = Some(pre::state_text(&d));
+                r.desc = Some(d);
             }
             Err(e) => r.failed.push(format!("state: {}", reason(&e))),
         },
@@ -248,6 +258,7 @@ fn compute(
         kind: "compute",
         shaders: Vec::new(),
         state: None,
+        desc: None,
         failed: Vec::new(),
         variant: None,
     };
@@ -278,10 +289,92 @@ fn archive_path(path: &Path) -> PathBuf {
 pub struct Options {
     pub out: Option<PathBuf>,
     pub book: Option<PathBuf>,
+    /// Write the records decoded whole into a book (`Some(None)`: the
+    /// cache's `pipelines` folder; `Some(Some(path))`: that folder, or the
+    /// folder of that `known-pipelines.bin`), for `victory warm` to make.
+    pub seed: Option<Option<PathBuf>>,
+}
+
+/// The containers of the records decoded whole, by BLAKE3.
+fn containers_of(archive: &[u8], records: &[Record]) -> HashMap<[u8; 32], Vec<u8>> {
+    let wanted: HashSet<[u8; 32]> = records
+        .iter()
+        .filter(|r| r.whole())
+        .flat_map(|r| r.shaders.iter().map(|s| s.1))
+        .collect();
+    let all: Vec<sgd5::Record<'_>> = sgd5::records(archive).collect();
+    let next = AtomicUsize::new(0);
+    let found = Mutex::new(HashMap::new());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some(r) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(bytes) = r.unpack() else { continue };
+                    let hash = *blake3::hash(&bytes).as_bytes();
+                    if wanted.contains(&hash) {
+                        lock(&found).insert(hash, bytes);
+                    }
+                }
+            });
+        }
+    });
+    found.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Seeding appends to the same files a run with `VICTORY_PIPELINE_BOOK=1`
+/// appends to (and cuts them at their last whole entry first): refused
+/// while another `victory` process runs, a run or a `victory warm`.
+fn refuse_while_running() -> Result<()> {
+    let others = pre::other_victory_processes().context("listing processes")?;
+    anyhow::ensure!(
+        others.is_empty(),
+        "victory is running (process {}): close it before --seed, which writes the book a run writes",
+        others.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
+}
+
+/// Writes the records decoded whole into the book in `dir`.
+fn seed(archive: &[u8], records: &[Record], dir: &Path) -> Result<pre::Seeded> {
+    let began = std::time::Instant::now();
+    let bytes = containers_of(archive, records);
+    let seeds: Vec<pre::Seed<'_>> = records
+        .iter()
+        .filter(|r| r.whole())
+        .filter_map(|r| {
+            let shaders = r
+                .shaders
+                .iter()
+                .map(|(s, h)| Some((*s, bytes.get(h)?.as_slice())))
+                .collect::<Option<Vec<_>>>()?;
+            Some(pre::Seed {
+                shaders,
+                state: r.desc.as_ref(),
+            })
+        })
+        .collect();
+    victory_core::ensure_outside_repo(dir)?;
+    let seeded =
+        pre::seed(dir, &seeds).with_context(|| format!("writing the book in {}", dir.display()))?;
+    println!(
+        "seed: {} records decoded whole, {} written into the book in {} ({} with a key the book had already or an earlier record gave), {} containers added, {:.1} s",
+        seeds.len(),
+        seeded.added,
+        dir.display(),
+        seeded.known,
+        seeded.shaders,
+        began.elapsed().as_secs_f64()
+    );
+    Ok(seeded)
 }
 
 pub fn run(game: PathBuf, o: Options) -> Result<()> {
-    let Options { out, book } = o;
+    let Options { out, book, seed: seeding } = o;
+    // Refused before the archive is read, and again before writing.
+    if seeding.is_some() {
+        refuse_while_running()?;
+    }
     let began = std::time::Instant::now();
     let path = archive_path(&game);
     let archive = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -371,6 +464,17 @@ pub fn run(game: PathBuf, o: Options) -> Result<()> {
 
     if let Some(book) = book {
         compare(&book, &records, &out)?;
+    }
+    if let Some(to) = seeding {
+        let dir = match to {
+            None => cfg.cache_subdir("pipelines")?,
+            Some(p) if p.file_name().is_some_and(|n| n == "known-pipelines.bin") => {
+                p.parent().map(Path::to_owned).unwrap_or_default()
+            }
+            Some(p) => p,
+        };
+        refuse_while_running()?;
+        seed(&archive, &records, &dir)?;
     }
     Ok(())
 }

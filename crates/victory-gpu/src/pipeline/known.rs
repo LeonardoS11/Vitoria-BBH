@@ -33,10 +33,10 @@ use super::host::{GraphicsState, HostPipeline};
 
 mod writer;
 
-const SHADERS: &str = "known-shaders.bin";
-const PIPELINES: &str = "known-pipelines.bin";
+pub(super) const SHADERS: &str = "known-shaders.bin";
+pub(super) const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
-const STAGES: [&str; 8] =
+pub(super) const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
@@ -197,7 +197,7 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
 
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+pub(super) fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
@@ -218,7 +218,7 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
+pub(super) fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
     let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
@@ -375,7 +375,7 @@ macro_rules! numbers {
 
 impl GraphicsState {
     /// The state as bytes.
-    fn put(&self, out: &mut Vec<u8>) {
+    pub(super) fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
         for f in [self.rasterizer.DepthBiasClamp, self.rasterizer.SlopeScaledDepthBias] {
             out.extend(f.to_le_bytes());
@@ -416,7 +416,7 @@ impl GraphicsState {
         }
     }
 
-    fn get(bytes: &[u8]) -> Option<GraphicsState> {
+    pub(super) fn get(bytes: &[u8]) -> Option<GraphicsState> {
         let mut g = GraphicsState::default();
         let (&bounds, mut rest) = bytes.split_first()?;
         g.depth_bounds = bounds != 0;

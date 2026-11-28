@@ -215,6 +215,15 @@ pub fn run(
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
+    // Multiplayer (feature `mp`, off by default; see crates/g6mp-client).
+    // Does nothing without VICTORY_MP=<g6mp-client.cfg>, which only the launcher's
+    // Multiplayer mode sets: Jogar and the measurements keep running with no network.
+    #[cfg(all(windows, feature = "mp"))]
+    if let Some(mp_cfg) = std::env::var_os("VICTORY_MP").filter(|v| !v.is_empty()) {
+        let mp_cfg = std::path::PathBuf::from(mp_cfg);
+        println!("multiplayer    {}", mp_cfg.display());
+        g6mp_client::start(image.base() as u64, &mp_cfg);
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),

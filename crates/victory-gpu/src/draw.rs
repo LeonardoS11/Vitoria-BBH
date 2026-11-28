@@ -154,6 +154,10 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a stage's tables are walked: whether `SLOT_DIRTY` marks every
+    /// page that stage's buffer stores touch (`VICTORY_DIRTY_BITMAP=1`,
+    /// trustno1 #849 759e189), so its views' ranges are not snapshotted.
+    static DIRTY_TRACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Diagnostics, while a stage's tables are walked: that stage's shader
     /// (its address; 0 otherwise), for what declares shader writes
     /// (`crate::host::declared_by`).
@@ -1741,6 +1745,29 @@ impl State {
         }
     }
 
+    /// Whether `SLOT_DIRTY` covers every buffer store of this stage
+    /// (`VICTORY_DIRTY_BITMAP=1` and a tracked translation; trustno1 #849
+    /// 759e189). Not when a view whose address the shader takes is at 0:
+    /// the shader marks no page then (it tests the address), and the range
+    /// would leave without a snapshot or a bit, its writes lost. Looked at
+    /// before `State::tables`, whose views' ranges are declared with it.
+    fn stage_dirty(&self, t: &crate::pipeline::Translated, compute: bool) -> bool {
+        if !crate::dirty::on() {
+            return false;
+        }
+        let tracked = t.host.dirty_tracked;
+        let zero = tracked
+            && t.host.user_data.iter().any(|u| {
+                matches!(u.root, RootType::Other(k) if k == victory_shader::emit::USER_VIEW_ADDRESS || k == victory_shader::emit::USER_VIEW_ADDRESS + 1)
+                    && self.view_address(compute, u.slot, u.dword) == 0
+            });
+        #[cfg(feature = "diagnostics")]
+        if t.stores {
+            crate::dirty::stage_counted(tracked, zero);
+        }
+        tracked && !zero
+    }
+
     /// The title address the view at dword `dword` of the table in root
     /// slot `slot` starts at, 0 without one.
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
@@ -1924,7 +1951,10 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.stages.iter().any(|s| {
+                !s.root_srvs.is_empty()
+                    || s.root_uavs.iter().any(|&(slot, _)| slot != victory_shader::emit::SLOT_DIRTY)
+            })
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -2006,7 +2036,9 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            let stage_dirty = self.stage_dirty(t, compute);
             STORES.set(t.stores);
+            DIRTY_TRACKED.set(stage_dirty);
             #[cfg(feature = "diagnostics")]
             DECLARER.set(std::sync::Arc::as_ptr(&stage.shader) as usize);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -2014,6 +2046,7 @@ impl State {
             }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
+            DIRTY_TRACKED.set(false);
             #[cfg(feature = "diagnostics")]
             DECLARER.set(0);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -2033,7 +2066,7 @@ impl State {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
-                    crate::memory::Use::Builds { back: writes }
+                    crate::memory::Use::Builds { back: writes, dirty: stage_dirty }
                 } else {
                     crate::memory::Use::Reads
                 };
@@ -2164,6 +2197,21 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_DIRTY {
+                    // Ours: 64 KiB dirty-page bitmap (`u251`).
+                    let Some(gpu) = list.dirty_gpu() else {
+                        return false;
+                    };
+                    // SAFETY: an open list; `list` holds the bitmap until reset.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2186,7 +2234,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, stage_dirty) {
                     return false;
                 }
             }
@@ -2215,7 +2263,11 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        dirty: bool,
     ) -> bool {
+        // The shader marks a root view's pages only at a nonzero
+        // `USER_ROOT_ADDRESS`: without one, the range is snapshotted.
+        let dirty = dirty && address.is_some_and(|a| a != 0);
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -2244,7 +2296,7 @@ impl State {
                 crate::host::wide_write(a, len, pipeline);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(a, len, 1, pipeline);
-                s.gpu_writes(list, a, len);
+                s.gpu_writes_dirty(list, a, len, dirty);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -5348,7 +5400,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::host::wide_write(address, len, 0);
                 #[cfg(feature = "diagnostics")]
                 crate::host::declared_by(address, len, 0, DECLARER.get());
-                shadow.gpu_writes(list, address, len);
+                shadow.gpu_writes_dirty(list, address, len, DIRTY_TRACKED.get());
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

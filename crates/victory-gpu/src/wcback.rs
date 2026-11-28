@@ -17,6 +17,37 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The console's protection bit for write-combined memory.
 const WRITE_COMBINED: u32 = 0x400;
+/// The bit the title adds to the write-combined page the GPU writes its
+/// fences into (asked for as 0x42404, 64 KiB, right after a 0x2404 pool):
+/// the CPU reads that page to see the GPU's progress, so what is written
+/// there on the card is always fetched, never left there.
+const FENCE_PAGE: u32 = 0x4_0000;
+/// The bit of memory the GPU reaches (0x2004 and 0x22004 both have it).
+const GPU_REACHED: u32 = 0x2000;
+/// The bit that makes such memory coherent with the GPU (0x22004): without
+/// it (0x2004, cached on the CPU) the console's CPU sees what the GPU wrote
+/// only after the title has the caches written back or invalidated.
+const COHERENT: u32 = 0x2_0000;
+
+/// `VICTORY_SKIP_NC_BACK=1` (with `VICTORY_SKIP_WC_BACK=1`, or `count` to
+/// only count it; off): memory
+/// the GPU reaches without coherence (0x2004) is treated as write-combined
+/// memory is: what shaders wrote there is left on the card. An experiment,
+/// to count the MB a frame it saves; expect picture faults where the title
+/// reads such memory after its own cache operations.
+fn non_coherent_too() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SKIP_NC_BACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether memory asked for as `protect` has what shaders write there left
+/// on the card under `VICTORY_SKIP_WC_BACK=1`.
+fn leaves(protect: u32) -> bool {
+    if protect & FENCE_PAGE != 0 {
+        return false;
+    }
+    protect & WRITE_COMBINED != 0 || (non_coherent_too() && protect & GPU_REACHED != 0 && protect & COHERENT == 0)
+}
 
 /// Reservations of `XMemVirtualAlloc`: start to (length, the protection the
 /// title asked for).
@@ -69,7 +100,7 @@ pub(crate) fn skip(from: usize, to: usize, copy: u64) -> bool {
         return false;
     }
     let combined = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).range(..to).next_back().is_some_and(
-        |(&base, &(len, protect))| base <= from && protect & WRITE_COMBINED != 0 && base.checked_add(len).is_some_and(|end| to <= end),
+        |(&base, &(len, protect))| base <= from && leaves(protect) && base.checked_add(len).is_some_and(|end| to <= end),
     );
     if combined {
         note_left(from, to);
@@ -106,7 +137,7 @@ pub(crate) fn uncompared(copy: u64, ranges: &[(usize, usize)]) -> bool {
     let all = ranges.iter().all(|&(from, to)| {
         from < to
             && reservations.range(..to).next_back().is_some_and(|(&base, &(len, protect))| {
-                base <= from && protect & WRITE_COMBINED != 0 && base.checked_add(len).is_some_and(|end| to <= end)
+                base <= from && leaves(protect) && base.checked_add(len).is_some_and(|end| to <= end)
             })
     });
     if all {
@@ -195,5 +226,21 @@ pub(crate) fn made_over(start: usize, len: usize) {
             "VICTORY_SKIP_WC_BACK: {n} copies made so far over memory whose shaders' bytes were left on the card ({} MB of it)",
             bytes >> 20
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fence page (0x42404) is always fetched; the write-combined pools
+    /// (0x2404) are left; cached memory (0x2004, 0x22004) only with
+    /// `VICTORY_SKIP_NC_BACK=1`, and the coherent kind never.
+    #[test]
+    fn the_fence_page_is_never_left_on_the_card() {
+        assert!(!leaves(0x42404));
+        assert!(leaves(0x2404));
+        assert!(!leaves(0x22004));
+        assert!(!leaves(0x4));
     }
 }

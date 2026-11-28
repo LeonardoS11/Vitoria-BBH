@@ -67,6 +67,31 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The last address bit the GPU's by-address directory reaches
+/// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
+/// Title memory above it is read as 0 by shaders that reach it by address
+/// (page 0x1fffff, "pages that had no copy"); placed there it lost vehicle
+/// panels and faces on an RTX 5070 Ti under Wine (#218). Kept here: this
+/// crate does not depend on the shader crate.
+const TITLE_TOP_BITS: u32 = 37;
+
+/// The top of title memory in address bits when `VICTORY_TITLE_TOP_BITS`
+/// asks for one (`=37`: below the by-address directory's 128 GiB, trustno1
+/// #1041 c71e16e; 33 to 46 taken); unset or anything else: the console's
+/// ranges, as before.
+fn title_top_bits() -> Option<u32> {
+    static TOP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *TOP.get_or_init(|| {
+        let top = std::env::var("VICTORY_TITLE_TOP_BITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|bits| (33..=46).contains(bits));
+        if let Some(bits) = top {
+            tracing::info!(bits, directory = TITLE_TOP_BITS, "title memory kept below 2^bits (VICTORY_TITLE_TOP_BITS)");
+        }
+        top
+    })
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -76,11 +101,19 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
+    address_range_below(flags, title_top_bits())
+}
+
+/// [`address_range`] with the top of title memory, if any, in address bits.
+fn address_range_below(flags: u64, top: Option<u32>) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
+    // `VICTORY_TITLE_TOP_BITS`: below the by-address directory's reach, where
+    // the title's pools fit many times over and shaders read what is there.
+    let bits = top.map_or(bits, |top| bits.min(u64::from(top)));
     (1 << 32, (1 << bits) - 1)
 }
 
@@ -2501,6 +2534,21 @@ mod tests {
         assert!(watched_block(layout(WATCHED_FROM, 0), true));
         assert!(!watched_block(layout(WATCHED_FROM - 1, 0), true));
         assert!(!watched_block(layout(WATCHED_FROM, 0), false));
+    }
+
+    #[test]
+    fn title_memory_stays_within_the_by_address_directory_when_asked() {
+        // Every 64-bit request: no field (40 bits on the console), and fields 1..=7.
+        for field in 0..8u64 {
+            let (lowest, highest) = address_range_below(field << 12, Some(TITLE_TOP_BITS));
+            assert_eq!(lowest, 1 << 32);
+            assert!(highest < 1 << TITLE_TOP_BITS, "field {field}: highest {highest:#x}");
+        }
+        // Not asked: the console's ranges.
+        assert_eq!(address_range_below(0, None), (1 << 32, (1 << 40) - 1));
+        assert_eq!(address_range_below(1 << 12, None), (1 << 32, (1 << 46) - 1));
+        // 32-bit requests keep the low 4 GiB.
+        assert_eq!(address_range_below(ADDRESS_32BIT, Some(TITLE_TOP_BITS)), (0, u32::MAX as usize));
     }
 
     #[test]

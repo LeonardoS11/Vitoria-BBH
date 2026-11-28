@@ -68,6 +68,8 @@ mod land;
 pub mod list;
 pub mod object;
 mod pagemap;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod refused;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

@@ -369,6 +369,15 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    // Every one, for `crate::refused` (diagnostics).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let mut bytes = [0u8; 128];
+        if !desc.is_null() && crate::host::read_into(desc, &mut bytes) {
+            let words: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+            crate::refused::note(SLOT, &words);
+        }
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.

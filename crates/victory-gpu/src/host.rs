@@ -9973,6 +9973,10 @@ impl Meter {
         meter_lines(move || {
             #[cfg(feature = "diagnostics")]
             crate::pagemap::line(frames);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::refused::line();
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::list::sync_line(frames);
             // Of a frame, ms preparing submissions and ms waiting for the GPU.
             let [cpu, gpu] = [0, 1].map(|i| {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames

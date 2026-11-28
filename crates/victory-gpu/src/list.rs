@@ -1711,6 +1711,44 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+/// The pipeline syncs the title sends only to have caches invalidated
+/// (flags 0xc280 or 0xc380 with control 0x20000): on the console they do
+/// not wait for earlier work. `VICTORY_SYNC_CACHE_ONLY=1` (off) puts no
+/// barrier for them; the others keep theirs.
+fn cache_only(flags: u32, control: u32) -> bool {
+    matches!(flags, 0xc280 | 0xc380) && control == 0x20000
+}
+
+/// `VICTORY_SYNC_CACHE_ONLY`.
+fn skip_cache_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SYNC_CACHE_ONLY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("VICTORY_SYNC_CACHE_ONLY=1: pipeline syncs that only invalidate caches put no barrier (experiment)");
+        }
+        on
+    })
+}
+
+/// Diagnostics: pipeline syncs per frame line: cache-only ones given a
+/// barrier, cache-only ones left without (`VICTORY_SYNC_CACHE_ONLY=1`), and
+/// the others.
+#[cfg(feature = "diagnostics")]
+static SYNCS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With the frame line (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sync_line(frames: f64) {
+    let n: Vec<f64> = SYNCS.iter().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames).collect();
+    if n.iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            "pipeline syncs per frame: cache-only (0xc280/0xc380, control 0x20000) with a barrier {:.1}, without (VICTORY_SYNC_CACHE_ONLY=1) {:.1}; others {:.1}",
+            n[0], n[1], n[2]
+        );
+    }
+}
+
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
@@ -1740,7 +1778,18 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                         "a pipeline sync"
                     );
                 }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            }
+            let skip = cache_only(flags, control) && skip_cache_only();
+            #[cfg(feature = "diagnostics")]
+            {
+                let which = if !cache_only(flags, control) { 2 } else { usize::from(skip) };
+                SYNCS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !skip {
+                    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                }
+            }
+            if skip {
+                return;
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };

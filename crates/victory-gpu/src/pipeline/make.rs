@@ -41,8 +41,30 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// A pass over the screen ([`GraphicsState::screen_pass`]).
+    /// A pass over the screen ([`GraphicsState::screen_pass`]), or a
+    /// first-scene producer ([`scene_input`]).
     screen: bool,
+    /// Started when the title creates it, even on a cold start
+    /// ([`scene_input`]).
+    scene_input: bool,
+    /// The last title frame a draw asked for it and found it not made
+    /// ([`newest`]).
+    asked_frame: AtomicU64,
+}
+
+/// The compute program that builds the heads' blend-shape map, which the
+/// title dispatches once: a dispatch dropped while its pipeline was still
+/// being made left the faces without their skin, eyes and teeth floating
+/// (the pipeline was made 29.8 s after its first bind on an RTX 4090 and an
+/// RTX 4080 SUPER with a cold cache; trustno1 #703 3a9f195). Made at
+/// creation it was ready long before that bind.
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
+/// Whether `shaders` make a pipeline the first scene needs at once, made at
+/// the title's creation of it whatever an earlier run saw, and waited for
+/// with the passes over the screen ([`screen_budget`]).
+fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.hash == HEAD_BLEND_SHAPE_MAP)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -59,12 +81,15 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let scene_input = scene_input(&shaders);
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: scene_input || graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            scene_input,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -110,6 +135,17 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+/// Why a draw or dispatch did not run (diagnostics): [`missing`]'s reason,
+/// or, for a pipeline that has a host pipeline, a binding or buffer the
+/// host could not give it (`State::prepare`, `State::bind`). Those drops
+/// were counted in the frame line but named in no per-reason line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dropped_why(missing: Option<String>, hashes: &str) -> String {
+    missing.unwrap_or_else(|| {
+        format!("has a host pipeline; a binding or buffer could not be given: {hashes}")
+    })
 }
 
 /// The hashes of the shaders `p` is made of.
@@ -166,6 +202,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         match compute_wait() {
             // A dispatch: waited for until its pipeline is made, past the
@@ -177,7 +215,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_made(p, most);
                 }
             }
-            _ => wait(p, crate::frame::current()),
+            _ => wait(p, frame),
         }
     }
     p.made.get()?.as_ref()
@@ -246,7 +284,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
+/// A first-scene producer ([`scene_input`]) is started at once in any case,
+/// ahead of the others.
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.scene_input {
+        start(p, REQUESTED);
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -412,6 +456,7 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    promotions_since_sweep: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -422,6 +467,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            promotions_since_sweep: 0,
             requested: VecDeque::new(),
         }
     }
@@ -447,17 +493,29 @@ impl Queue {
         } else {
             self.early.push_back(p.clone());
         }
+        if prev == EARLY {
+            self.promotions_since_sweep += 1;
+        }
         Some(prev == NOT_QUEUED)
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        // Requested work can keep stale early entries behind an unclaimed one.
+        // Sweep on a worker, only after enough promotions to pay for this scan.
+        let early_slots = self.early.len() + self.slow.len();
+        if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
+            let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
+            self.early.retain(early);
+            self.slow.retain(early);
+            self.promotions_since_sweep = 0;
+        }
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -469,6 +527,29 @@ impl Queue {
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+}
+
+/// `VICTORY_PIPELINE_NOW_FIRST=1`: of the requested pipelines, the first
+/// one a draw of this frame or the one before asked for, else the oldest.
+/// In the order asked alone, a cold library had the world's requests waiting
+/// 10 to 175 s behind requests of scenes the title had already left, and the
+/// frame on screen got none of its own until those were made. Off: in the
+/// order asked, as before.
+fn now_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
+}
+
+fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+    if !now_first() {
+        return list.pop_front();
+    }
+    let since = crate::frame::current().saturating_sub(1);
+    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    match at {
+        Some(at) => list.remove(at),
+        None => list.pop_front(),
     }
 }
 
@@ -619,6 +700,42 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)));
     }
 
+    /// Every drop gets a reason: one with a host pipeline (a failed binding
+    /// or a buffer without a host copy) is named, not left out of the split.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn every_dropped_draw_has_a_reason() {
+        assert_eq!(dropped_why(Some("being made".into()), "aa+bb"), "being made");
+        assert_eq!(
+            dropped_why(None, "aa+bb"),
+            "has a host pipeline; a binding or buffer could not be given: aa+bb"
+        );
+    }
+
+    /// The heads' blend-shape map is a first-scene producer: started when the
+    /// title creates its pipeline, and its dispatch waits with the passes over
+    /// the screen's budget, not the ordinary one.
+    #[test]
+    fn the_head_blend_shape_map_is_made_at_creation() {
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                probe: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+            })
+        };
+        let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
+        assert!(head.scene_input && head.screen, "made at creation, with the screen passes' budget");
+        let other = Pending::new(vec![shader("0123456789abcdef")], None);
+        assert!(!other.scene_input && !other.screen);
+    }
+
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
@@ -650,6 +767,28 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        assert!(queue.pop(false, 1).is_none());
+    }
+
+    #[test]
+    fn promoted_work_releases_its_early_references_while_requests_continue() {
+        let mut queue = Queue::new();
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (regular, slow) = (new(), new());
+        queue.push_as(&regular, EARLY, false);
+        queue.push_as(&slow, EARLY, true);
+        let mut completed = Vec::new();
+        for i in 0..128 {
+            let p = new();
+            completed.push(Arc::downgrade(&p));
+            assert_eq!(queue.push_as(&p, EARLY, i % 2 == 0), Some(true));
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+            assert!(Arc::ptr_eq(&p, &queue.pop(false, 1).unwrap()));
+        }
+        let held = completed.iter().filter(|p| p.strong_count() != 0).count();
+        assert!(held <= 2, "{held} completed jobs still held by early queues");
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &regular));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow));
         assert!(queue.pop(false, 1).is_none());
     }
 

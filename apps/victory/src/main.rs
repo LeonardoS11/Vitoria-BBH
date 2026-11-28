@@ -8,6 +8,8 @@ mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+#[cfg(windows)]
+mod pipeline_cache;
 mod run;
 mod shader;
 mod translate;
@@ -140,6 +142,29 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Decode the title's precompiled pipeline cache (in `shaders.rpf`)
+    /// offline and write each record's key as the runtime names the
+    /// pipeline (state text, shader hashes, title pipeline key) to a file
+    /// outside the repository; with --book, set a recorded book beside it;
+    /// with --seed, write them into the book for `victory warm` to make.
+    #[cfg(windows)]
+    PipelineCache {
+        /// The game folder (or its `shaders.rpf`).
+        game: PathBuf,
+        /// Where the keys go (default: the cache's `pipelines` folder).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// A `known-pipelines.bin` (or its folder) to compare with.
+        #[arg(long)]
+        book: Option<PathBuf>,
+        /// Write the records decoded whole into the book (as runs with
+        /// `VICTORY_PIPELINE_BOOK=1` write the pipelines the title creates),
+        /// for `victory warm` to make: into the given folder (or the folder
+        /// of the given `known-pipelines.bin`), by default the cache's
+        /// `pipelines` folder. Refused while victory runs.
+        #[arg(long, value_name = "BOOK", num_args = 0..=1)]
+        seed: Option<Option<PathBuf>>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -166,6 +191,24 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
+    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
+    /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
+    /// --device, the host device handed over and DLSS run three times on
+    /// stand-in textures; with --present too, three seconds of presents with
+    /// frame generation in a window of ours.
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "2560x1440")]
+        output: String,
+        /// Make the host device and run DLSS on it.
+        #[arg(long)]
+        device: bool,
+        /// Present for three seconds with frame generation (with --device).
+        #[arg(long)]
+        present: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -241,6 +284,10 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::PipelineCache { game, out, book, seed } => {
+            pipeline_cache::run(game, pipeline_cache::Options { out, book, seed })
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -260,6 +307,17 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -307,4 +365,23 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_takes_an_optional_book() {
+        let seed = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+            Command::PipelineCache { seed, .. } => seed,
+            _ => unreachable!(),
+        };
+        assert_eq!(seed(&["victory", "pipeline-cache", "shaders.rpf"]), None);
+        assert_eq!(seed(&["victory", "pipeline-cache", "shaders.rpf", "--seed"]), Some(None));
+        assert_eq!(
+            seed(&["victory", "pipeline-cache", "--seed", "book", "shaders.rpf"]),
+            Some(Some(PathBuf::from("book")))
+        );
+    }
 }

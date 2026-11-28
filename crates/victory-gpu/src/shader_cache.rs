@@ -136,6 +136,9 @@ fn build() -> [u8; 32] {
             // The water light's tile lists a slot a lane (fxceless cd93552).
             "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_LDS_FEWER_MEETS",
+            // The loop latch in its lane region and global stores fencing
+            // UAVs at s_barrier (trustno1 #894, off).
+            "VICTORY_LOOP_LATCH_FIX",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -151,6 +154,13 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // The GPU dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`, trustno1 #849
+        // 759e189): its stores and `SLOT_DIRTY` are in the DXIL. Only when
+        // on, like the switch above, so the translations cached without it
+        // (the same DXIL, and no `dirty_tracked` byte) keep their key.
+        if victory_shader::emit::dirty_bitmap() {
+            bytes.extend_from_slice(b"VICTORY_DIRTY_BITMAP=1");
         }
         bytes
     });
@@ -386,6 +396,11 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Only under `VICTORY_DIRTY_BITMAP=1` (its own key, [`build`]): off,
+    // the entry stays as [`FORMAT`] 2 wrote it.
+    if victory_shader::emit::dirty_bitmap() {
+        out.push(u8::from(s.dirty_tracked));
+    }
     out
 }
 
@@ -456,6 +471,12 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    // The `dirty_tracked` byte, written only with the bitmap on ([`encode`]).
+    let dirty_tracked = if victory_shader::emit::dirty_bitmap() {
+        r.take(1)?[0] != 0
+    } else {
+        false
+    };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -467,6 +488,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        dirty_tracked,
         },
         made_by,
     ))
@@ -503,7 +525,23 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            dirty_tracked: false,
         }
+    }
+
+    /// The `dirty_tracked` byte: written and read back only with
+    /// `VICTORY_DIRTY_BITMAP=1`; off, the entry is the one format 2 wrote.
+    #[test]
+    fn dirty_tracked_is_kept_only_with_the_bitmap_on() {
+        let off = encode(&shader(), "src");
+        assert_eq!(decode(&off).map(|d| d.0), Some(shader()));
+        victory_shader::emit::set_dirty_bitmap_for_test(Some(true));
+        let tracked = HostShader { dirty_tracked: true, ..shader() };
+        let on = encode(&tracked, "src");
+        let back = decode(&on).map(|d| d.0);
+        victory_shader::emit::set_dirty_bitmap_for_test(None);
+        assert_eq!(on.len(), off.len() + 1);
+        assert_eq!(back, Some(tracked));
     }
 
     #[test]

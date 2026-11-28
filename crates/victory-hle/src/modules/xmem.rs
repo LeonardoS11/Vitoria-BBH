@@ -67,6 +67,31 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The last address bit the GPU's by-address directory reaches
+/// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
+/// Title memory above it is read as 0 by shaders that reach it by address
+/// (page 0x1fffff, "pages that had no copy"); placed there it lost vehicle
+/// panels and faces on an RTX 5070 Ti under Wine (#218). Kept here: this
+/// crate does not depend on the shader crate.
+const TITLE_TOP_BITS: u32 = 37;
+
+/// The top of title memory in address bits when `VICTORY_TITLE_TOP_BITS`
+/// asks for one (`=37`: below the by-address directory's 128 GiB, trustno1
+/// #1041 c71e16e; 33 to 46 taken); unset or anything else: the console's
+/// ranges, as before.
+fn title_top_bits() -> Option<u32> {
+    static TOP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *TOP.get_or_init(|| {
+        let top = std::env::var("VICTORY_TITLE_TOP_BITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|bits| (33..=46).contains(bits));
+        if let Some(bits) = top {
+            tracing::info!(bits, directory = TITLE_TOP_BITS, "title memory kept below 2^bits (VICTORY_TITLE_TOP_BITS)");
+        }
+        top
+    })
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -76,11 +101,19 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// the title's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 fn address_range(flags: u64) -> (usize, usize) {
+    address_range_below(flags, title_top_bits())
+}
+
+/// [`address_range`] with the top of title memory, if any, in address bits.
+fn address_range_below(flags: u64, top: Option<u32>) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
+    // `VICTORY_TITLE_TOP_BITS`: below the by-address directory's reach, where
+    // the title's pools fit many times over and shaders read what is there.
+    let bits = top.map_or(bits, |top| bits.min(u64::from(top)));
     (1 << 32, (1 << bits) - 1)
 }
 
@@ -174,7 +207,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. What the
+            // GPU may do there is the title's word for the part
+            // (`VICTORY_GPU_RO_SKIP`: the 174 MiB heap's read-only prefix is
+            // asked for this way).
+            if !base.is_null() {
+                victory_gpu::title_memory_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -239,6 +278,11 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    // Whatever was noted of the range before, this is the title's word for
+    // it now (`VICTORY_GPU_RO_SKIP`).
+    if !at.is_null() {
+        victory_gpu::title_memory_gpu_protection(at as usize, size, asked);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -2148,6 +2192,16 @@ fn commit(base: usize, len: usize) -> bool {
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
+    // At the commit limit: drop the spare upload chunks the GPU side keeps
+    // idle (committed pages Windows can then give out) and try once more.
+    // 16 GB machines reached the limit while streaming core_restofworld.rpf,
+    // with hundreds of MB often kept spare at that moment (trustno1 #1049).
+    // SAFETY: as above.
+    if victory_gpu::trim_spare_chunks() > 0
+        && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    {
+        return true;
+    }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
     false
 }
@@ -2347,31 +2401,53 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+    } else if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
+        // Joined placeholders are a new reservation: nothing noted of the
+        // parts' GPU protection holds for it (`VICTORY_GPU_RO_SKIP`).
+        victory_gpu::title_memory_gpu_protection(address as usize, size, 0);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualProtect`, only with `VICTORY_GPU_RO_SKIP=1` or
+/// `VICTORY_GPU_RO_CHECK=1` (else the title calls the host's): the call
+/// goes through as it is, and the range's GPU protection is the one asked
+/// for; if the call fails, the range is not taken for read-only any more.
+extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    // SAFETY: the title's own arguments.
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    victory_gpu::title_memory_gpu_protection(address as usize, size, if ok != 0 { protect } else { 0 });
+    ok
+}
+
 pub(crate) fn module() -> HleModule {
+    let mut exports = vec![
+        crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+        hle_export!(XMemAlloc),
+        hle_export!(XMemFree),
+        hle_export!(XMemAllocDefault),
+        hle_export!(XMemFreeDefault),
+        hle_export!(XMemIsToolsMemAvailable),
+        hle_export!(XMemAllocatePhysicalPages),
+        hle_export!(XMemFreePhysicalPages),
+        hle_export!(XMemMapPhysicalPages),
+        hle_export!(XMemMapPhysicalPagesScatter),
+        hle_export!(XMemVirtualAlloc),
+        hle_export!(XMemVirtualQuery),
+        hle_export!(XMemGetWorkingSetStatistics),
+        hle_export!(XMemTransferMemory),
+    ];
+    // Only then: with both switches off the title's VirtualProtect is the
+    // host's, as before.
+    if victory_gpu::gpu_ro_tracking() {
+        exports.push(crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize });
+    }
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: vec![
-            crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
-            hle_export!(XMemAlloc),
-            hle_export!(XMemFree),
-            hle_export!(XMemAllocDefault),
-            hle_export!(XMemFreeDefault),
-            hle_export!(XMemIsToolsMemAvailable),
-            hle_export!(XMemAllocatePhysicalPages),
-            hle_export!(XMemFreePhysicalPages),
-            hle_export!(XMemMapPhysicalPages),
-            hle_export!(XMemMapPhysicalPagesScatter),
-            hle_export!(XMemVirtualAlloc),
-            hle_export!(XMemVirtualQuery),
-            hle_export!(XMemGetWorkingSetStatistics),
-            hle_export!(XMemTransferMemory),
-        ],
+        exports,
     }
 }
 
@@ -2468,6 +2544,21 @@ mod tests {
         assert!(watched_block(layout(WATCHED_FROM, 0), true));
         assert!(!watched_block(layout(WATCHED_FROM - 1, 0), true));
         assert!(!watched_block(layout(WATCHED_FROM, 0), false));
+    }
+
+    #[test]
+    fn title_memory_stays_within_the_by_address_directory_when_asked() {
+        // Every 64-bit request: no field (40 bits on the console), and fields 1..=7.
+        for field in 0..8u64 {
+            let (lowest, highest) = address_range_below(field << 12, Some(TITLE_TOP_BITS));
+            assert_eq!(lowest, 1 << 32);
+            assert!(highest < 1 << TITLE_TOP_BITS, "field {field}: highest {highest:#x}");
+        }
+        // Not asked: the console's ranges.
+        assert_eq!(address_range_below(0, None), (1 << 32, (1 << 40) - 1));
+        assert_eq!(address_range_below(1 << 12, None), (1 << 32, (1 << 46) - 1));
+        // 32-bit requests keep the low 4 GiB.
+        assert_eq!(address_range_below(ADDRESS_32BIT, Some(TITLE_TOP_BITS)), (0, u32::MAX as usize));
     }
 
     #[test]

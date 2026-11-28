@@ -30,6 +30,9 @@ pub mod frame_rate;
 // LOCAL (victory-perf, via our wt5): VICTORY_RENDER_SCALE / VICTORY_OWN_UPSCALER / VICTORY_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
+// LOCAL (dlss/base): the app sets this for DLSS / frame generation.
+#[cfg(windows)]
+pub use hooks::FFX_PATH_ENV;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
@@ -62,7 +65,7 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, set_before_thread_shutdown};
+pub use threads::{disable_thread_calls, exit_notices, set_before_thread_shutdown};
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]

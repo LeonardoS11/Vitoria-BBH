@@ -113,6 +113,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::refused::scan(bytes);
             #[cfg(windows)]
             if stage == "compute" && let Some(role) = crate::ambient::role(bytes) {
                 tracing::info!(?role, hash = &full.to_hex()[..16], "a program the indirect-light stand-in follows");
@@ -543,21 +545,21 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
-/// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
+/// Counts a draw or dispatch of `this` that did not run (diagnostics),
+/// always with a reason ([`make::dropped_why`]): the per-reason lines add up
+/// to the frame line's dropped count.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        "no pipeline set".to_owned()
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        match skipped_shader(p) {
+            Some(hash) => format!("skipped shader {hash}"),
+            None => make::dropped_why(make::missing(&p.host), &make::hashes(&p.host)),
+        }
     };
-    if let Some(why) = why {
-        note_why(why);
-    }
+    note_why(why);
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -790,6 +792,8 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
+#[cfg(windows)]
+pub mod precompiled;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]

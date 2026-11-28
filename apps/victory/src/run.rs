@@ -53,6 +53,61 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
+    // is loaded before anything of the title or the host GPU, and fails soft;
+    // only if it offers one of them does the title render through its
+    // FidelityFX path, which DLSS takes over (the loader's `VICTORY_FFX_PATH`
+    // patches; LOCAL: there in place of upstream's `native_1440p::prepare_upscaler`).
+    let asked = match victory_hle::streamline::Asked::from_env() {
+        Ok(asked) => Some(asked),
+        Err(why) => {
+            // A switch we cannot read is no reason not to run the title.
+            tracing::warn!("{why}; DLSS and frame generation stay off");
+            println!("upscaling      {why}; DLSS and frame generation stay off");
+            None
+        }
+    };
+    let available = asked.as_ref().map(victory_hle::streamline::init).unwrap_or_default();
+    // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at the mode's scale
+    // with its own FidelityFX upscaling (no Streamline): DLSS's comparison.
+    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    if let Some(asked) = asked.as_ref() {
+        let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
+        if asked.any() || fsr_path {
+            println!(
+                "upscaling      DLSS {}, frame generation {}{}",
+                if available.dlss { "on" } else if asked.dlss { "asked, not available (see the log): the title's own upscaling runs" } else { "off" },
+                if available.framegen {
+                    "on"
+                } else if available.fsr_framegen {
+                    "by AMD's FSR 3"
+                } else if asked.framegen || asked.fsr_framegen {
+                    "asked, not available"
+                } else {
+                    "off"
+                },
+                upscaler
+                    .map(|m| format!(", scene at the {} scale ({}) through the title's FidelityFX path", m.name(), m.scale()))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(mode) = upscaler {
+            for lever in ["VICTORY_OWN_UPSCALER", "VICTORY_RENDER_SCALE", "VICTORY_UPSCALER", "VICTORY_FFX_SCALE"] {
+                if std::env::var_os(lever).is_some() {
+                    println!("upscaling      {lever} is left out: the DLSS mode sets the upscaler and the scene's size");
+                }
+            }
+            // SAFETY: nothing else runs yet; the loader reads these when it
+            // maps the title.
+            unsafe {
+                std::env::remove_var("VICTORY_OWN_UPSCALER");
+                std::env::remove_var("VICTORY_RENDER_SCALE");
+                std::env::remove_var("VICTORY_UPSCALER");
+                std::env::remove_var("VICTORY_FFX_SCALE");
+                std::env::set_var(victory_loader::FFX_PATH_ENV, format!("{},{}", mode.ffx_mode(), mode.scale()));
+            }
+        }
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -162,7 +217,10 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // The title's FidelityFX calls go through ours when DLSS or frame
+    // generation is on (bound as before otherwise).
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

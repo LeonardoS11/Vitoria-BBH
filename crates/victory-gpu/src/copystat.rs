@@ -134,8 +134,15 @@ pub(crate) enum C {
     /// Microseconds of the title copies counted in `CopyBytes` (the copy and
     /// fill steps of submissions).
     CopyUs,
+    /// Root signatures set on host lists by draws and dispatches
+    /// (`SetGraphicsRootSignature`, `SetComputeRootSignature`): with
+    /// `VICTORY_ROOT_CACHE` pipelines of one layout share one, and a change
+    /// of pipeline no longer sets it again.
+    RootSetsGraphics,
+    RootSetsCompute,
 }
 const COUNTERS: usize = 80;
+const _: () = assert!((C::RootSetsCompute as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1016,8 +1023,9 @@ fn log_memory() {
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
     let targets = crate::resource::targets_census();
+    let [targets_made, targets_released] = crate::resource::TARGET_TEXTURES.each_ref().map(|n| n.load(Relaxed));
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB. Of the first, {} whose title memory has a newer target now {:.0} MB and {} whose title          memory is not mapped now, placed or not, {:.0} MB; title textures the host renders to or writes since the          start: {targets_made} made, {targets_released} released",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -1030,6 +1038,10 @@ fn log_memory() {
         mb(targets[7]),
         targets[8],
         mb(targets[9]),
+        targets[12],
+        mb(targets[13]),
+        targets[14],
+        mb(targets[15]),
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
@@ -1470,6 +1482,11 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    tracing::info!(
+        "host root signatures set per frame: {:.0} graphics, {:.0} compute (VICTORY_ROOT_CACHE shares them)",
+        c[C::RootSetsGraphics as usize],
+        c[C::RootSetsCompute as usize],
+    );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1479,6 +1496,14 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames)
+    );
+    tracing::info!(
+        "waits for the views' locks per frame, all threads (number, time): {}",
+        crate::descriptor::view_lock_waits(frames)
+    );
+    tracing::info!(
+        "waits for the texture queues' locks per frame, all threads (number, time): {}",
+        crate::descriptor::host::queue_lock_waits(frames)
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));

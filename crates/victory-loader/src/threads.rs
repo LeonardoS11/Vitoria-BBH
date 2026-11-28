@@ -74,6 +74,9 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// The thread that runs the process exit ([`detach_all`]); 0 before.
+static EXIT_THREAD: AtomicU32 = AtomicU32::new(0);
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -91,6 +94,22 @@ pub fn set_before_thread_shutdown(save: fn()) {
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
+    // The first call (the CRT's exit or the HLE's ExitProcess) does the
+    // work; a later one must not end threads or detach images twice.
+    // SAFETY: a plain query of the calling thread.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if EXITING.swap(true, Ordering::SeqCst) {
+        // Another thread is exiting: returning would let this one end the
+        // process in the middle of that one's final save and detach. It is
+        // ended with the other threads, or by the exit's watchdog.
+        if EXIT_THREAD.load(Ordering::SeqCst) != me {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        return;
+    }
+    EXIT_THREAD.store(me, Ordering::SeqCst);
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -105,7 +124,6 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
-    EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or
@@ -151,6 +169,16 @@ extern "C" fn detach_all() {
             )
         };
     }
+}
+
+/// Sends the process-detach notices detach_all sends, from an exit path that
+/// does not run the CRT's atexit functions (the HLE's ExitProcess): title
+/// images are mapped from prepared copies with no entry point and no TLS
+/// callbacks, so the OS loader tells them nothing, and this is the only path
+/// that can. The first call (from here or the CRT) does the work; later ones
+/// return.
+pub fn exit_notices() {
+    detach_all();
 }
 
 /// Ends this process when the title images do not detach in time. It does

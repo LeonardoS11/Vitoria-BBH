@@ -92,6 +92,20 @@ fn least() -> u64 {
     })
 }
 
+/// The reservation `at` lies in: the protection the title asked for and the
+/// reservation's length (diagnostics; known only while
+/// `VICTORY_SKIP_WC_BACK` is set, which keeps the reservations).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reservation_of(at: usize) -> Option<(u32, usize)> {
+    RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=at)
+        .next_back()
+        .filter(|&(&base, &(len, _))| at < base.saturating_add(len))
+        .map(|(_, &(len, protect))| (protect, len))
+}
+
 /// Whether the piece `[from, to)` of title memory, which shaders wrote on
 /// the card in a host copy of `copy` bytes, is left there.
 pub(crate) fn skip(from: usize, to: usize, copy: u64) -> bool {

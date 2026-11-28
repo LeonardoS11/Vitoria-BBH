@@ -24,11 +24,16 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
+#[cfg(windows)]
+pub use victory_gpu::streamline;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
+#[cfg(windows)]
+pub use victory_gpu::pipeline::precompiled as precompiled_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
@@ -104,6 +109,25 @@ mod tests {
             r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
             None
         );
+    }
+
+    /// ExitProcess is an exit a title can reach without the CRT's exit:
+    /// it must be ours, so the loader's process-detach notices run before
+    /// the host ends the process.
+    #[test]
+    fn exit_process_resolves_to_our_export() {
+        let r = HleResolver::default();
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ] {
+            assert_eq!(
+                r.classify(dll, &name("ExitProcess")),
+                Some(Provenance::Hle),
+                "{dll}"
+            );
+        }
     }
 
     #[cfg(windows)]

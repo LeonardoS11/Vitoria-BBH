@@ -879,6 +879,8 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // A fence's value: the events waiting for it are set.
+        crate::fence::written(at as usize, bytes);
     }
 }
 
@@ -922,7 +924,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+/// Frames presented so far (also for `crate::host::awake`, in every build).
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1294,6 +1296,10 @@ extern "system" fn copy_page_mappings(
         for r in ranges {
             let len = u64::from(r.count) * PAGE;
             stat.range(r.kind, r.count);
+            #[cfg(windows)]
+            if matches!(r.kind, 0..=2) {
+                crate::watch::page_mapping_copied(at, len, r.kind != 2);
+            }
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {

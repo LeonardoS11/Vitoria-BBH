@@ -286,6 +286,9 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        if deferred.placed_first.is_none() {
+            deferred.placed_first = Some(deferred.copies.len());
+        }
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
@@ -391,7 +394,7 @@ impl View {
         match step {
             Step::Placed(p) => View::Put { dst: p.dst, len: p.len, from: p.from },
             &Step::Copy(dst, _, len) => View::Writes { at: dst, len },
-            &Step::GpuWrite(_, at, len) => View::Writes { at, len },
+            &Step::GpuWrite(_, at, len, _) => View::Writes { at, len },
             Step::Run(_) => View::Run,
             &Step::Fill(_, src, len, _) => View::Fill { src, len },
             _ => View::Other,

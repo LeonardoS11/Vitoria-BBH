@@ -87,6 +87,10 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod dirty_off_tests;
+#[cfg(all(test, windows))]
+mod dirty_tests;
+#[cfg(all(test, windows))]
 mod helper_lane_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
@@ -121,10 +125,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
+pub use lower::dirty::{dirty_bitmap, set_dirty_bitmap_for_test};
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    DIRTY_WORDS, SLOT_DIRTY, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     CONSTANT_READS, constants_own_slot, constants_raw, raw_views, set_raw_views, set_view_heap_limit, take_constant_sites, view_heap_limit,
 };
@@ -196,6 +201,29 @@ pub fn lds_fewer_meets() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FEWER_MEETS").is_some_and(|v| v == "1"))
 }
 
+/// Two translator fixes of trustno1 #894 (72883f5), by hand
+/// (`VICTORY_LOOP_LATCH_FIX=1`; off by default, and then the DXIL is as
+/// before). Part of the translation: the shader cache keys on it.
+/// - A per-lane branch that closes a loop (the code leads back to it) is in
+///   its own region: a lane that left the loop does not run it again, so no
+///   group barrier stands in a loop only some lanes run (a TDR, 0x887A0005).
+/// - A program that writes title memory through `global_store` or
+///   `global_atomic` writes UAVs: its `s_barrier` gets the global UAV fence.
+pub fn loop_latch_fix() -> bool {
+    #[cfg(test)]
+    if LOOP_LATCH_FIX_FORCED.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_LATCH_FIX").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`loop_latch_fix`] on for this test thread whatever the environment.
+    pub(crate) static LOOP_LATCH_FIX_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -226,7 +254,10 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked: `127` is every pass with it), 128 what a loop
+///   computes the same way on every pass computed once before it (not on
+///   unless asked either: `191` adds it to the usual ones, `255` is every
+///   pass).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -366,6 +397,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Whether every buffer or flat-memory write in this shader updates the
+    /// GPU dirty-page bitmap (`u<SLOT_DIRTY>`).
+    pub dirty_tracked: bool,
 }
 
 impl HostShader {
@@ -890,6 +924,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        dirty_tracked: l.dirty_tracked,
     };
     Ok((shader, wave_size))
 }
@@ -1182,7 +1217,9 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(all, 255);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1833,6 +1870,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            dirty_tracked: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1845,6 +1883,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                dirty_tracked: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2454,6 +2493,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            dirty_tracked: l.dirty_tracked,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2589,6 +2629,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                dirty_tracked: false,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2725,6 +2766,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            dirty_tracked: l.dirty_tracked,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -2872,6 +2914,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                dirty_tracked: l.dirty_tracked,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3288,6 +3331,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            dirty_tracked: false,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

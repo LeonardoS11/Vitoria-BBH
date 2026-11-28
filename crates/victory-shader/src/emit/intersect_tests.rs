@@ -194,6 +194,7 @@ pub(super) fn build_compute_shader(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        dirty_tracked: lowered.dirty_tracked,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -857,4 +858,113 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
     }
+}
+
+/// Compute programs that write title memory only through `Fields::Flat` (`global_store_dword`,
+/// `global_atomic_add`): with `VICTORY_LOOP_LATCH_FIX=1` their `s_barrier` takes the global UAV
+/// fence (mode 11, `1 | 2 | 8`); without it, as before (mode 9). From trustno1 #894 (72883f5),
+/// without its run on the card.
+#[test]
+fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_with_the_switch() {
+    for fix in [false, true] {
+        super::LOOP_LATCH_FIX_FORCED.set(fix);
+        let build_flat_cs = |words: &[u32]| -> HostShader {
+            let mut code_words = words.to_vec();
+            code_words.push(0xBF81_0000); // s_endpgm
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1, // s0, s1: 64-bit base address
+                    threads: [128, 1, 1],
+                }),
+                code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            HostShader {
+                stage: HwStage::Cs,
+                dxil: lowered.dxil,
+                user_data: lowered.user_data,
+                samplers: lowered.samplers,
+                static_samplers: Vec::new(),
+                root_cbvs: lowered.root_cbvs,
+                root_srvs: lowered.root_srvs,
+                root_uavs: lowered.root_uavs,
+                root_indexed_views: res.root_indexed_views,
+                dirty_tracked: lowered.dirty_tracked,
+            }
+        };
+
+        // Control 1: `global_load_dword` + `s_barrier` alone has no UAV write -> mode 9 (`1 | 8`).
+        let load_only = build_flat_cs(&[
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0xDC30_8000,
+            0x047D_0002, // global_load_dword v4, v[2:3], off
+            0xBF8A_0000, // s_barrier
+        ]);
+        assert_eq!(
+            super::bitcode::census::barrier_modes(&load_only.dxil),
+            Some(vec![9])
+        );
+
+        // Control 2: `global_store_dword` alone + `s_barrier` -> mode 11 (`1 | 2 | 8`).
+        let store_only = build_flat_cs(&[
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0xDC70_8000,
+            0x007D_0002, // global_store_dword v[2:3], v0, off
+            0xBF8A_0000, // s_barrier
+        ]);
+        assert_eq!(
+            super::bitcode::census::barrier_modes(&store_only.dxil),
+            Some(vec![if fix { 11 } else { 9 }])
+        );
+
+        // Control 3: `global_atomic_add` alone + `s_barrier` -> mode 11 (`1 | 2 | 8`).
+        let atomic_only = build_flat_cs(&[
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0x7E08_0281, // v_mov_b32 v4, 1
+            0xDCC8_8000,
+            0x007D_0402, // global_atomic_add v[2:3], v4, off
+            0xBF8A_0000, // s_barrier
+        ]);
+        assert_eq!(
+            super::bitcode::census::barrier_modes(&atomic_only.dxil),
+            Some(vec![if fix { 11 } else { 9 }])
+        );
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            for s in [&load_only, &store_only, &atomic_only] {
+                let mut copy = s.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+        }
+    }
+    super::LOOP_LATCH_FIX_FORCED.set(false);
 }

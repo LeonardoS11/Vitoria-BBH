@@ -391,7 +391,7 @@ impl View {
         match step {
             Step::Placed(p) => View::Put { dst: p.dst, len: p.len, from: p.from },
             &Step::Copy(dst, _, len) => View::Writes { at: dst, len },
-            &Step::GpuWrite(_, at, len) => View::Writes { at, len },
+            &Step::GpuWrite(_, at, len, _) => View::Writes { at, len },
             Step::Run(_) => View::Run,
             &Step::Fill(_, src, len, _) => View::Fill { src, len },
             _ => View::Other,

@@ -50,6 +50,13 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// Milliseconds draws have waited for it, all frames together
+    /// ([`total_cap_ms`]).
+    waited_ms: AtomicU64,
+    /// With [`offscreen_budget`]: a frame's wait ran out (half or more of
+    /// the budget) while it was still being made; later frames do not wait
+    /// for it until it is made.
+    missed_wait: AtomicBool,
 }
 
 /// The compute program that builds the heads' blend-shape map, which the
@@ -90,6 +97,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            waited_ms: AtomicU64::new(0),
+            missed_wait: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -170,6 +179,28 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// `VICTORY_PIPELINE_OFFSCREEN_WAIT_MS=<ms>` (unset or 0: off, as before):
+/// the budget of the passes not over the screen, in place of
+/// [`wait_budget`], and a pipeline that took half of it or more without
+/// being made is not waited for again until it is made (CHECK6960 c51df9f:
+/// 80 ms; a multi-second compile otherwise took the budget of frame after
+/// frame). With `VICTORY_PIPELINE_TOTAL_CAP_MS` the waits that still happen
+/// count towards the cap.
+fn offscreen_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PIPELINE_OFFSCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
+        if let Some(ms) = ms {
+            tracing::info!(ms, "host pipeline off-screen wait budget per frame, missed pipelines not waited for again (VICTORY_PIPELINE_OFFSCREEN_WAIT_MS)");
+        }
+        ms.map(Duration::from_millis)
+    })
+}
+
+/// Waits not made because the pipeline had missed an earlier frame's
+/// budget ([`offscreen_budget`]).
+static SKIPPED_REPEAT: AtomicU64 = AtomicU64::new(0);
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -177,6 +208,22 @@ fn screen_budget() -> Duration {
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
         Duration::from_millis(millis)
+    })
+}
+
+/// Waiting allowed for one pipeline over all frames together
+/// (`VICTORY_PIPELINE_TOTAL_CAP_MS=<ms>`; unset or 0: no cap, as before).
+/// One that never gets made (six ray-traced shadow pipelines on Proton) took
+/// the whole budget of every frame otherwise, 1.8 fps; past the cap its
+/// draws are dropped until it is made. Passes over the screen are not capped.
+fn total_cap_ms() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_PIPELINE_TOTAL_CAP_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
+        if let Some(ms) = cap {
+            tracing::info!(ms, "host pipeline total wait cap per pipeline (VICTORY_PIPELINE_TOTAL_CAP_MS)");
+        }
+        cap
     })
 }
 
@@ -360,8 +407,17 @@ fn stalled(frame: u64) -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let offscreen = if screen { None } else { offscreen_budget() };
+    let budget = if screen { screen_budget() } else { offscreen.unwrap_or_else(wait_budget) };
     if budget.is_zero() || stalled(frame) {
+        return;
+    }
+    if offscreen.is_some() && p.missed_wait.load(Ordering::Acquire) {
+        SKIPPED_REPEAT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let cap = if screen { None } else { total_cap_ms() };
+    if cap.is_some_and(|cap| p.waited_ms.load(Ordering::Relaxed) >= cap) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -397,6 +453,28 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     let waited = started.elapsed().min(left);
     waiting.end();
+    if offscreen.is_some() && p.made.get().is_none() && waited >= budget / 2 && !p.missed_wait.swap(true, Ordering::AcqRel) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                skipped = SKIPPED_REPEAT.load(Ordering::Relaxed),
+                shaders = ?p.shaders,
+                "a host pipeline missed the off-screen wait budget: not waited for again until it is made"
+            );
+        }
+    }
+    if let Some(cap) = cap {
+        let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+        let after = before.saturating_add(waited.as_millis() as u64);
+        if before < cap && after >= cap && p.made.get().is_none() {
+            tracing::warn!(
+                ms = after,
+                shaders = ?p.shaders,
+                "a host pipeline passed VICTORY_PIPELINE_TOTAL_CAP_MS of waiting: its draws are dropped until it is made"
+            );
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

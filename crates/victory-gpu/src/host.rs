@@ -3853,6 +3853,9 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        // Texture read-backs land in title memory once the list has run
+        // (trustno1 #876 6dc6a5e).
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -12778,3 +12781,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+#[cfg(test)]
+mod texture_back_join_tests {
+    /// A part writing a texture read-back (`deferred.texture_backs`) over
+    /// `[a, b)` is not joined with a next part reading `[a, b)` on the CPU
+    /// (`Step::Fill`), while ranges beside it still join (trustno1 #876).
+    #[test]
+    fn joinable_waits_for_texture_backs_and_joins_disjoint_parts() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let ahead = host.new_list().unwrap();
+        let (a, b) = (0x20_0000usize, 0x28_0000usize);
+        let (buffer, _) = host.upload_buffer(256).unwrap();
+        ahead.deferred().texture_backs.push(crate::texback::Back::test_range(buffer, a, b));
+
+        // Overlapping `Step::Fill` (> 64 KiB so `fill_is_titles` never masks it) is blocked.
+        let next_overlap = host.new_list().unwrap();
+        next_overlap.defer_fill(0x1000 as *mut u8, (a + 0x1_0000) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_overlap]));
+
+        // Single-byte overlap at the start boundary `[a - 0x2_0000 + 1, a + 1)` is also blocked.
+        let next_edge = host.new_list().unwrap();
+        next_edge.defer_fill(0x1000 as *mut u8, (a - 0x2_0000 + 1) as *const u8, 0x2_0000);
+        assert!(!super::joinable(std::iter::once(&ahead), &[&next_edge]));
+
+        // Adjacent `[a - 0x2_0000, a)` and disjoint `[b, b + 0x2_0000)` ranges still join.
+        let next_before = host.new_list().unwrap();
+        next_before.defer_fill(0x1000 as *mut u8, (a - 0x2_0000) as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_before]));
+
+        let next_after = host.new_list().unwrap();
+        next_after.defer_fill(0x1000 as *mut u8, b as *const u8, 0x2_0000);
+        assert!(super::joinable(std::iter::once(&ahead), &[&next_after]));
+
+        for list in [&ahead, &next_overlap, &next_edge, &next_before, &next_after] {
+            list.close();
+            list.reset();
+        }
+    }
+}

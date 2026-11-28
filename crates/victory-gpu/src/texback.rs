@@ -138,6 +138,31 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+
+    /// A read-back of nothing that lands over `[at, end)` (tests).
+    #[cfg(test)]
+    pub(crate) fn test_range(buffer: ID3D12Resource, at: usize, end: usize) -> Self {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 41,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .expect("1x1 test layout");
+        Self {
+            buffer,
+            footprints: Vec::new(),
+            rows: Vec::new(),
+            mips: 1,
+            layout: tex.planes.into_iter().next().expect("single plane").layout,
+            ticket: track(0, at, end),
+        }
+    }
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.

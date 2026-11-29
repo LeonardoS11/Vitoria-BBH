@@ -75,16 +75,19 @@ valor é a mediana do tempo de quadro em rodadas de 4 a 7 minutos, quase sempre
 **Cidade, ao ar livre, andando** (RTX 3080 Ti, ~5.200 desenhos por quadro). É a
 cena que importa e é o foco atual:
 
-| Build | Mediana | Pior quadro | fps |
-|---|---|---|---|
-| base com as correções de imagem (a que jogamos), uma rodada | 70,5 ms | 158 ms | ~14 |
-| base atual com `VICTORY_GPU_RO_SKIP=1`, três rodadas | 54–55,5 ms | 79–95 ms | ~18 |
+| Build, cache de shaders quente | Mediana | 5 % piores | Pior quadro | fps |
+|---|---|---|---|---|
+| base anterior (só as correções de imagem) | 60,7 ms | 70,7 ms | 74,7 ms | ~16,5 |
+| base atual com a configuração de jogar abaixo | 59,7 ms | 72,5 ms | 78,3 ms | ~16,8 |
 
-**Leia essa tabela com cuidado:** a primeira linha é uma rodada só e pode ter
-sido medida com o cache de shaders frio. Com o personagem parado no mesmo ponto
-e o cache quente, as duas builds empatam (55,6 contra 53,6 ms, uma rodada cada).
-A comparação andando, alternada e com cache quente, está sendo refeita; até lá
-não afirmamos ganho na cidade.
+Uma rodada de cada, na mesma rota. Na cidade o ganho da base atual é pequeno; em
+interiores é maior (62,9–64,5 contra 73,0–74,5 ms numa RTX 3080 Ti, e 44 contra
+51–52 ms numa RTX 5070 Ti). Números de 70 ms ou mais que citamos antes para a
+base anterior eram de cache frio e não valem como comparação.
+
+Duas lições de medição que nos custaram um dia: a primeira abertura de cada
+build compila shaders e não serve para comparar (aqueça e descarte), e rodadas
+em que o dono do PC mexeu na máquina saem contaminadas mesmo quando alternadas.
 
 Na cidade a placa fica parada cerca de um terço do quadro esperando o
 processador. Uma única thread, a que prepara os envios para a placa, trabalha
@@ -204,6 +207,8 @@ VICTORY_CARD_STEPS_LEARN=0     VICTORY_BAKE_SOURCES=1
 VICTORY_PLACED_ORDER=1         VICTORY_SKIP_WC_BACK=1
 VICTORY_RENDER_SCALE=0.6667    VICTORY_EARLY_TABLES=16
 VICTORY_AMBIENT=0.8            VICTORY_AMBIENT_SPECULAR=0.5
+VICTORY_GPU_RO_SKIP=1          VICTORY_REMAP_SYNC_MS=8
+VICTORY_TEXTURE_STAGE_MB=64
 ```
 
 O jogo roda sem rede.

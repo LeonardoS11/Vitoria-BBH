@@ -6470,6 +6470,10 @@ mod port7_tests {
     /// before asking is told of that write.
     #[test]
     fn no_write_is_lost_with_port_7() {
+        // The standing asking is one for the process: no other test's
+        // submission (`ask_once`) may come between ours (they run one at a time
+        // in the renderer).
+        let _one = one_view_test();
         askers_and_a_submission(1);
         askers_and_a_submission(2);
     }

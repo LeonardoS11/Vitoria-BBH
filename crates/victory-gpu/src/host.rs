@@ -796,13 +796,127 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        // Let go of on the reaper thread ([`reaper`]), if there is one.
         let objects: Vec<Retired> = done.into_iter().map(|(_, r)| r).collect();
+        // `VICTORY_BURY_ASIDE=1`: on a thread of their own, the caller
+        // dropping its own while that one is behind ([`bury_aside`]).
+        let Some(objects) = bury_aside_send(objects) else {
+            continue;
+        };
+        // Let go of on the reaper thread ([`reaper`]), if there is one.
         if let Some(tx) = reaper()
             && let Err(std::sync::mpsc::SendError(Reaped::Objects(objects))) = tx.send(Reaped::Objects(objects))
         {
             drop(objects);
         }
+    }
+}
+
+/// Retired objects dropped by a thread of their own, apart from the reaper's
+/// lists (`VICTORY_BURY_ASIDE=1`; off by default: [`reaper`] drops them with
+/// the lists, as before, or the caller with `VICTORY_REAPER=0`). Ported from
+/// foxhound 7281175 (crates/victory-gpu/src/host.rs `bury`,
+/// GPL-3.0-or-later; first in its 4349ab5 "FoxHound v0.8"). Lives beside
+/// [`bury_lag`], which still decides when they are due.
+///
+/// Why, there: the caller (the thread that lands flights and tells the title
+/// the card is done) spent 15 to 27 ms ten times in 2.4 s dropping some
+/// 20,000 slot references a frame and host copies whose release frees their
+/// memory, and the title's waits for the next landing stood behind it. Here
+/// the reaper already takes them off that thread, but one reaper does both
+/// the lists' resets (which the next flights reuse) and these drops: with the
+/// switch, a list's reset no longer waits behind a scene's worth of drops.
+///
+/// But not much later: what waits to be dropped holds the card's memory. So
+/// while more than [`BURY_MOST`] objects wait for the thread, the caller drops
+/// its own (the origin's bound; with it the card stood at its budget with
+/// 12,000 textures waiting at a long cutscene's start before it had one).
+fn bury_aside() -> Option<&'static std::sync::mpsc::Sender<Vec<Retired>>> {
+    static ASIDE: OnceLock<Option<std::sync::mpsc::Sender<Vec<Retired>>>> = OnceLock::new();
+    ASIDE
+        .get_or_init(|| {
+            if !std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "1") {
+                return None;
+            }
+            let (sender, receiver) = std::sync::mpsc::channel::<Vec<Retired>>();
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    for gone in receiver {
+                        let _dropping = crate::timeline::span("retired objects dropped (VICTORY_BURY_ASIDE)");
+                        let n = gone.len() as u64;
+                        drop(gone);
+                        BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+}
+
+/// [`bury`]'s objects to [`bury_aside`]'s thread: `None` if they went there
+/// or were dropped here (the thread behind); back if the switch is off.
+fn bury_aside_send(objects: Vec<Retired>) -> Option<Vec<Retired>> {
+    let Some(sender) = bury_aside() else {
+        return Some(objects);
+    };
+    let n = objects.len() as u64;
+    if bury_aside_takes(BURY_WAITING.load(Ordering::Relaxed)) {
+        let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+        BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+        // (The thread gone, which it never is: here.)
+        if let Err(back) = sender.send(objects) {
+            BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+            drop(back.0);
+        }
+        return None;
+    }
+    let times = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if times == 1 || times.is_multiple_of(1000) {
+        tracing::info!(
+            times,
+            waiting = BURY_WAITING.load(Ordering::Relaxed),
+            most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+            "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+        );
+    }
+    drop(objects);
+    None
+}
+
+/// Whether [`bury_aside`]'s thread takes more with `waiting` objects waiting
+/// for it.
+fn bury_aside_takes(waiting: u64) -> bool {
+    waiting < BURY_MOST
+}
+
+/// Retired objects handed to [`bury_aside`]'s thread and not dropped yet; the
+/// most there were, and how often the caller dropped its own because more
+/// than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires (some 20,000 slot
+/// references), as in the origin.
+const BURY_MOST: u64 = 1_000_000;
+
+#[cfg(test)]
+mod bury_aside_tests {
+    /// Off unless asked for: retired objects go the way they went.
+    #[test]
+    fn off_by_default_the_objects_come_back() {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some() {
+            return;
+        }
+        assert!(super::bury_aside().is_none());
+        assert_eq!(super::bury_aside_send(Vec::new()).map(|v| v.len()), Some(0));
+    }
+
+    /// The thread takes more until [`super::BURY_MOST`] wait for it.
+    #[test]
+    fn the_thread_takes_until_too_many_wait() {
+        assert!(super::bury_aside_takes(0));
+        assert!(super::bury_aside_takes(super::BURY_MOST - 1));
+        assert!(!super::bury_aside_takes(super::BURY_MOST));
     }
 }
 

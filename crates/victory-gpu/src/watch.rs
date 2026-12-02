@@ -4190,6 +4190,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no stream.)
+    crate::texture::live_freed(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -4201,6 +4203,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    crate::texture::live_freed(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -4224,6 +4227,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream.)
+    if len != 0 {
+        crate::texture::live_freed(at, len);
+    }
     crate::gpuro::freed(at, len, || Some(allocation_end(at, at)).filter(|&end| end > at));
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

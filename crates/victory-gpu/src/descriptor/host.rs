@@ -1083,6 +1083,47 @@ const FLAG_CHECKED: u8 = 1 << 0;
 /// then in [`TextureQueue::mapped`].
 const FLAG_MAPPED: u8 = 1 << 1;
 
+/// Whether the texture pass scans a copy of the queue's entries without the
+/// queue's lock (`VICTORY_QUEUE_SNAPSHOT=1`; off). Under the lock the scan
+/// looked at every queued slot (some 40,000 in the first gameplay area) while
+/// the title's recording threads, whose descriptor writes note their slots in
+/// the queue, waited behind it; with the switch the lock is held only for a
+/// copy of the entries (32 bytes each). What is taken is what was queued when
+/// copied: a slot written after that waits for the next pass, and the pass's
+/// report of it is matched by its write ([`TextureQueue::same`]), so
+/// the newer write stays queued. Idea and switch from foxhound e10d6b4
+/// (readmet3xt-lab/foxhound, GPL-3.0), rewritten for this queue.
+fn queue_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+/// The slots of `entries` due at `frame` into `due` (if given), and the
+/// queue's counts ([`TextureQueue::census`]).
+fn scan_due(entries: &[Entry], frame: u64, mut due: Option<&mut Due>) -> [u64; 5] {
+    let mut c = [entries.len() as u64, 0, 0, 0, 0];
+    for e in entries {
+        let mapped = e.flags & FLAG_MAPPED != 0;
+        if mapped {
+            c[3] += 1;
+        } else if e.looks > 0 {
+            c[2] += 1;
+        }
+        if e.due <= frame {
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(e.written));
+            if let Some(due) = due.as_deref_mut() {
+                if e.looks > 0 || mapped {
+                    due.again.push((e.index, e.write));
+                } else {
+                    due.fresh.push((e.index, e.write));
+                }
+            }
+        }
+    }
+    c
+}
+
 /// What the queue of textures picked by index knows of a title slot: the
 /// fields every pass reads, packed to 32 bytes so that a look at every slot
 /// of the queue (some 40,000 in the first gameplay area) touches half the
@@ -1336,28 +1377,14 @@ impl TextureQueue {
     /// [`TextureQueue::census`], in one look at every slot: what the queue's
     /// lock is held for. The order is made after it is let go
     /// ([`TextureQueue::in_order`]).
-    fn due_and_census(&self, frame: u64, mut due: Option<&mut Due>) -> [u64; 5] {
-        let mut c = [self.entries.len() as u64, 0, 0, 0, 0];
-        for e in &self.entries {
-            let mapped = e.flags & FLAG_MAPPED != 0;
-            if mapped {
-                c[3] += 1;
-            } else if e.looks > 0 {
-                c[2] += 1;
-            }
-            if e.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(e.written));
-                if let Some(due) = due.as_deref_mut() {
-                    if e.looks > 0 || mapped {
-                        due.again.push((e.index, e.write));
-                    } else {
-                        due.fresh.push((e.index, e.write));
-                    }
-                }
-            }
-        }
-        c
+    fn due_and_census(&self, frame: u64, due: Option<&mut Due>) -> [u64; 5] {
+        scan_due(&self.entries, frame, due)
+    }
+
+    /// The queue's entries, copied into `into` (for a scan without the lock, [`queue_snapshot`]).
+    fn copy_entries(&self, into: &mut Vec<Entry>) {
+        into.clear();
+        into.extend_from_slice(&self.entries);
     }
 
     /// What [`TextureQueue::due`] says of `due`. Only what `max` takes is
@@ -2494,7 +2521,14 @@ impl HostHeap {
             let [again, fresh] = [0, 1].map(|i| self.due_room[i].load(Relaxed));
             Some(Due::with_capacity(again + again / 8, fresh + fresh / 8))
         };
-        let census = {
+        let census = if queue_snapshot() {
+            // (the copy's room is kept for the next pass; the scan runs with the lock let go)
+            thread_local! { static COPY: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            COPY.with_borrow_mut(|copy| {
+                self.queue().copy_entries(copy);
+                scan_due(copy, frame, due.as_mut())
+            })
+        } else {
             let textures = self.queue();
             textures.due_and_census(frame, due.as_mut())
         };
@@ -6451,6 +6485,29 @@ mod tests {
         assert!(q.mapped.is_empty() && q.checked.is_empty());
         assert_eq!(q.waits.len(), q.entries.len());
         assert_eq!(q.queued.len(), 66);
+    }
+
+    /// `VICTORY_QUEUE_SNAPSHOT`: the scan of a copy of the entries gives the
+    /// slots due and the counts the scan under the lock gives.
+    #[test]
+    fn a_scan_of_the_queues_copy_matches_the_scan_under_its_lock() {
+        let mut q = TextureQueue::default();
+        for i in 0..300u32 {
+            q.written(i, u64::from(i % 17), u64::from(i % 17), false);
+        }
+        for i in (0..300).step_by(7) {
+            q.remove(i);
+        }
+        q.partly(50, q.entry(50).unwrap().write, 3, 4096);
+        let mut copy = Vec::new();
+        q.copy_entries(&mut copy);
+        for frame in [0, 5, 9, 16, 40] {
+            let (mut a, mut b) = (Due::default(), Due::default());
+            let locked = q.due_and_census(frame, Some(&mut a));
+            assert_eq!(scan_due(&copy, frame, Some(&mut b)), locked, "{frame}");
+            assert_eq!((a.again, a.fresh), (b.again, b.fresh), "{frame}");
+            assert_eq!(scan_due(&copy, frame, None), q.census(frame));
+        }
     }
 
     /// The queue of textures picked by index serves the slots looked at

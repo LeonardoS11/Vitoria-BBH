@@ -4227,9 +4227,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream.)
-    if len != 0 {
-        crate::texture::live_freed(at, len);
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
+    // whole allocation, no length, to the end found before it goes.)
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
     }
     crate::gpuro::freed(at, len, || Some(allocation_end(at, at)).filter(|&end| end > at));
     if len != 0 {

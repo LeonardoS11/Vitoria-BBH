@@ -18,7 +18,14 @@
 //!   the card's compares tell whether a piece wholly inside such a range ever
 //!   changed ([`checked`]): it must not, for `_SKIP` to be safe.
 //!
-//! With both off nothing is recorded and nothing here is reached.
+//! - `VICTORY_GPU_RO_GUARD=1` (off; only with `_SKIP`): one declaration in
+//!   [`GUARD_EVERY`] that meets read-only memory is kept whole, and the card's
+//!   compares after it are looked at as `_CHECK` looks at them; a changed piece
+//!   wholly inside a read-only range turns the skip off for the rest of the run,
+//!   with one warning ([`guard_keeps_whole`], [`checked`]). Idea from foxhound
+//!   20ee694 (readmet3xt-lab/foxhound, GPL-3.0), written for this module.
+//!
+//! With all off nothing is recorded and nothing here is reached.
 //!
 //! What is kept is said by the title's calls, each one for the range it
 //! names, as the latest word: every `XMemVirtualAlloc` (a reservation, a
@@ -60,6 +67,51 @@ pub(crate) fn skip() -> bool {
     *ON.get_or_init(|| {
         !check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "1")
     })
+}
+
+/// `VICTORY_GPU_RO_GUARD=1` (with [`skip`]): see the module.
+pub(crate) fn guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| skip() && std::env::var_os("VICTORY_GPU_RO_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// [`guard`]: one declaration meeting read-only memory in this many is kept whole.
+const GUARD_EVERY: u64 = 64;
+
+/// [`guard`] saw the GPU change read-only memory: the skip is off for the run.
+static TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: declarations meeting read-only memory the guard saw, those kept whole.
+static GUARD_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the read-only parts are cut out now: [`skip`], unless [`guard`] tripped.
+pub(crate) fn skip_now() -> bool {
+    skip() && !TRIPPED.load(Relaxed)
+}
+
+/// Whether the card's compares are looked at for read-only memory: [`check`],
+/// or [`guard`] until it trips.
+pub(crate) fn looked_at() -> bool {
+    check() || guard() && !TRIPPED.load(Relaxed)
+}
+
+/// Whether the `seen`-th declaration (from 0) meeting read-only memory is kept whole.
+fn guard_picks(seen: u64) -> bool {
+    seen % GUARD_EVERY == 0
+}
+
+/// [`guard`]'s choice for a declaration that meets read-only memory: true
+/// (kept whole, so its compare shows whether the GPU wrote there) for one in
+/// [`GUARD_EVERY`].
+pub(crate) fn guard_keeps_whole() -> bool {
+    if !guard() {
+        return false;
+    }
+    let keep = guard_picks(GUARD_SEEN[0].fetch_add(1, Relaxed));
+    if keep {
+        GUARD_SEEN[1].fetch_add(1, Relaxed);
+    }
+    keep
 }
 
 /// Whether read-only ranges are kept at all (either switch).
@@ -272,11 +324,21 @@ fn inside(start: u64, len: u64) -> u8 {
     }
 }
 
-/// `VICTORY_GPU_RO_CHECK=1`: the card's compare found the piece
+/// `VICTORY_GPU_RO_CHECK=1` or [`guard`]: the card's compare found the piece
 /// `[at, at + len)` of title memory changed by the GPU, in a range declared
 /// `declared`. Counted, and said, when the piece lies in read-only memory.
 pub(crate) fn checked(at: u64, len: u64, declared: (usize, usize)) {
     match inside(at, len) {
+        2 if !check() => {
+            // (the guard: kept whole and changed – the rule the skip rests on is broken)
+            if guard() && !TRIPPED.swap(true, Relaxed) {
+                tracing::warn!(
+                    piece = format_args!("{at:#x}..{:#x}", at + len),
+                    declared = format_args!("{:#x}..{:#x}", declared.0, declared.1),
+                    "VICTORY_GPU_RO_GUARD: the GPU changed a piece of GPU-read-only title memory:                      VICTORY_GPU_RO_SKIP is off for the rest of the run"
+                );
+            }
+        }
         2 => {
             LINE[2].fetch_add(1, Relaxed);
             let n = HITS.fetch_add(1, Relaxed) + 1;
@@ -309,7 +371,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "GPU-read-only title memory per frame ({}): {:.1} MB declared written cut out of {declarations:.0} declarations{}; \
-         {hits:.1} changed pieces wholly inside it, {edges:.1} on its edge ({} inside since the start); {count} ranges {} MB known",
+         {hits:.1} changed pieces wholly inside it, {edges:.1} on its edge ({} inside since the start); {count} ranges {} MB known{}",
         if skip() {
             "VICTORY_GPU_RO_SKIP=1"
         } else {
@@ -319,12 +381,30 @@ pub(crate) fn line(frames: f64) {
         if skip() { "" } else { " (would be)" },
         HITS.load(Relaxed),
         bytes >> 20,
+        if guard() {
+            format!(
+                "; guard (VICTORY_GPU_RO_GUARD): {} declarations met it, {} kept whole and checked, {}",
+                GUARD_SEEN[0].load(Relaxed),
+                GUARD_SEEN[1].load(Relaxed),
+                if TRIPPED.load(Relaxed) { "TRIPPED: the skip is off" } else { "not tripped" }
+            )
+        } else {
+            String::new()
+        },
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{read_only, reset, writable_in};
+    use super::{GUARD_EVERY, guard_picks, read_only, reset, writable_in};
+
+    /// The guard keeps the first declaration of every 64 whole, and no two in a row.
+    #[test]
+    fn the_guard_keeps_one_declaration_in_sixty_four() {
+        let kept: Vec<u64> = (0..256).filter(|&n| guard_picks(n)).collect();
+        assert_eq!(kept, vec![0, 64, 128, 192]);
+        assert_eq!(GUARD_EVERY, 64);
+    }
 
     #[test]
     fn read_only_protections() {

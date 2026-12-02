@@ -3088,7 +3088,7 @@ impl CardPlan {
     /// are told to [`crate::gpuro::checked`], which counts those in
     /// GPU-read-only title memory.
     fn check_gpu_ro(&self, differs: &[u32]) {
-        if !crate::gpuro::check() {
+        if !crate::gpuro::looked_at() {
             return;
         }
         for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {

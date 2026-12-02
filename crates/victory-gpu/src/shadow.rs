@@ -3555,8 +3555,13 @@ impl Shadow {
             self.gpu_writes_dirty(list, address, len, tracked);
             return;
         };
+        // (`VICTORY_GPU_RO_GUARD`: one in 64 kept whole, for the card's compare to look at)
+        if crate::gpuro::skip_now() && crate::gpuro::guard_keeps_whole() {
+            self.gpu_writes_dirty(list, address, len, tracked);
+            return;
+        }
         crate::gpuro::clipped(len, parts.iter().map(|&(a, b)| b - a).sum());
-        if !crate::gpuro::skip() {
+        if !crate::gpuro::skip_now() {
             self.gpu_writes_dirty(list, address, len, tracked);
             return;
         }

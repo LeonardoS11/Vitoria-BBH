@@ -33,6 +33,9 @@ param(
     [ValidateSet('jogavel','dlss')][string]$Build,
     [ValidateSet('0','1')][string]$Chao,
     [ValidateSet('0','1')][string]$Mnk,
+    [ValidateSet('bot','online')][string]$MpModo,           # PC local: teste com bot (v2, 127.0.0.1) ou online
+    [ValidateSet('pe','carro','entrasai')][string]$MpBot,   # o que o bot faz no teste com bot
+    [string]$PararMp = '',                                  # interno: arquivo que encerra o teste com bot (o jogo fechou)
     [string]$Nome,
     [ValidateSet('entrar','sair','continuar','parar-agora','participar','convite')][string]$Ajuda,
     [string]$Jogo,
@@ -40,10 +43,17 @@ param(
 )
 
 $Pasta = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Padrao = [ordered]@{ Modo='jogar'; Console='S'; RT='0'; Upscaling='propria'; FG='0'; FGDebug='1'; Som='1'; Build='jogavel'; Chao='0'; Mnk='0'; Nome='' }
+$Padrao = [ordered]@{ Modo='jogar'; Console='S'; RT='0'; Upscaling='propria'; FG='0'; FGDebug='1'; Som='1'; Build='jogavel'; Chao='0'; Mnk='0'; MpModo='bot'; MpBot='pe'; Nome='' }
 $UrlComoUsar = 'https://github.com/LeonardoS11/Vitoria-BBH'   # repositório público do kit (COMO-USAR.md)
 $RegexNome = '^[A-Za-z0-9 _-]{1,24}$'   # o mesmo que o kit aceita (Initialize-Multiplayer)
 
+# Chamada direta ao worker (saída capturada): o worker escreve em UTF-8, e o PowerShell decodifica a saída de um filho
+# pela página do console (OEM) — "não" virava "n├úo". Troca a página só durante a chamada.
+function Invoke-WorkerUtf8([string[]]$a) {
+    $ant = $null; try { $ant = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
+    try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker @a 2>$null }
+    finally { if ($ant) { try { [Console]::OutputEncoding = $ant } catch {} } }
+}
 # ================================================================ layout (o ÚNICO lugar com caminhos)
 function Get-Layout {
     $worker = Join-Path $Pasta 'worker.ps1'; $comum = Join-Path $Pasta 'comum.ps1'
@@ -51,9 +61,9 @@ function Get-Layout {
         # Contrato do kit 17 (nota kit-layout-para-launcher.md): o launcher só chama o worker.ps1; exe, variáveis e
         # perfil vêm assinados do servidor do kit. config.json desta pasta é do kit: as preferências vão em launcher.json.
         $L = [ordered]@{ Tipo = 'kit'; Raiz = $Pasta; Prefs = (Join-Path $Pasta 'launcher.json')
-            Worker = $worker; CmdIniciar = (Join-Path $Pasta 'iniciar.cmd'); Versao = ''; TemAgente = $false; TemNomeOnline = $false; TemAbrir = $false; TemComponentes = $false; TemPreparar = $false; TemOpcoes = $false; TemAtualizar = $false }
+            Worker = $worker; CmdIniciar = (Join-Path $Pasta 'iniciar.cmd'); Versao = ''; TemAgente = $false; TemNomeOnline = $false; TemAbrir = $false; TemComponentes = $false; TemPreparar = $false; TemOpcoes = $false; TemAtualizar = $false; TemSens = $false }
         try { $m = [regex]::Match([IO.File]::ReadAllText($comum), '(?m)^\$script:KitVersao\s*=\s*(\d+)'); if ($m.Success) { $L.Versao = $m.Groups[1].Value } } catch {}
-        try { $w = [IO.File]::ReadAllText($worker); $L.TemAgente = $w -match '\$Agente\b'; $L.TemNomeOnline = $w -match '\$NomeOnline\b'; $L.TemAbrir = $w -match "'abrir'"; $L.TemComponentes = $w -match '\$Componentes\b'; $L.TemPreparar = $w -match '\$PrepararJogo\b'; $L.TemOpcoes = $w -match '\$JogarOpcoes\b'; $L.TemAtualizar = $w -match '\$Atualizar\b' } catch {}
+        try { $w = [IO.File]::ReadAllText($worker); $L.TemAgente = $w -match '\$Agente\b'; $L.TemNomeOnline = $w -match '\$NomeOnline\b'; $L.TemAbrir = $w -match "'abrir'"; $L.TemComponentes = $w -match '\$Componentes\b'; $L.TemPreparar = $w -match '\$PrepararJogo\b'; $L.TemOpcoes = $w -match '\$JogarOpcoes\b'; $L.TemAtualizar = $w -match '\$Atualizar\b'; $L.TemSens = $w -match '\$Sensibilidade\b' } catch {}
         return [pscustomobject]$L
     }
     # PC de quem organiza: o layout inteiro vem de launcher.local.json (não publicado). Campos:
@@ -61,13 +71,15 @@ function Get-Layout {
     #   ExeUnico NomeUnico UnicoFsr UnicoVars{} (se ExeUnico vier preenchido, ele é o único exe: as opções viram só variáveis;
     #   UnicoVars são as VICTORY_* que a receita dele soma à da z32 — z40: GPU_RO_SKIP=1, REMAP_SYNC_MS=8 — e o "Chão" some)
     #   MnkIni Streamline FidelityFX BaixarStreamline BaixarFidelityFX CacheDir DataDir Trinco MpScript MpPreciso[]
+    #   MpScriptBot MpPrecisoBot[] (teste do multiplayer v2 com bot neste PC) MpServidorV2 (se existir, o online é o v2)
     $arq = Join-Path $Pasta 'launcher.local.json'
     if (-not (Test-Path -LiteralPath $arq)) { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = '' } }
     try { $j = Get-Content -LiteralPath $arq -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop }
     catch { return [pscustomobject]@{ Tipo = 'nenhum'; Erro = "launcher.local.json inválido: $($_.Exception.Message)" } }
     $L = [ordered]@{ Tipo = 'local'; Prefs = (Join-Path $Pasta 'config.json'); MpLog = (Join-Path $Pasta 'multiplayer.log') }
     foreach ($k in 'Testar', 'GameDir', 'ExeJogavel', 'NomeJogavel', 'ExeDlss', 'NomeDlss', 'ExeUnico', 'NomeUnico', 'MnkIni', 'MnkIniVeiculo', 'MnkIniAntigo', 'Streamline', 'FidelityFX',
-                   'BaixarStreamline', 'BaixarFidelityFX', 'CacheDir', 'DataDir', 'Trinco', 'MpScript') { $L[$k] = [string]$j.$k }
+                   'BaixarStreamline', 'BaixarFidelityFX', 'CacheDir', 'DataDir', 'Trinco', 'MpScript', 'MpScriptBot', 'MpServidorV2') { $L[$k] = [string]$j.$k }
+    $L.MpPrecisoBot = @($j.MpPrecisoBot | Where-Object { $_ } | ForEach-Object { [string]$_ })
     $L.UnicoVars = [ordered]@{}; if ($j.UnicoVars) { foreach ($pr in $j.UnicoVars.PSObject.Properties) { if ($pr.Name -like 'VICTORY_*') { $L.UnicoVars[$pr.Name] = [string]$pr.Value } } }
     $L.DlssFsr = [bool]$j.DlssFsr; $L.UnicoFsr = [bool]$j.UnicoFsr; $L.MpPreciso = @($j.MpPreciso | Where-Object { $_ } | ForEach-Object { [string]$_ })
     if (-not $L.NomeJogavel) { $L.NomeJogavel = 'jogável' }; if (-not $L.NomeUnico) { $L.NomeUnico = 'única' }
@@ -147,8 +159,11 @@ function ConvertFrom-JogarOpcoes($j) {
         aceita = [pscustomobject]@{ console = @($(if ($op.perfil.ok) { @($op.perfil.valores) } else { @('S') }) | ForEach-Object { ([string]$_).ToUpper() })
             rt = [bool]$op.rt.ok; upscaling = $up; fg = $fgModo -ne 'off'; fgdebug = [bool]$op.fgdebug.ok; som = [bool]$op.som.ok; mnk = [bool]$op.mnk.ok }
         porque = [pscustomobject]@{ dlss = [string]$op.upscaling.porque; fg = [string]$op.fg.porque; mnk = [string]$op.mnk.porque }
+        # mnk.sens (kit com -Sensibilidade): velocidade da câmera atual no bindings.ini do kit; $null sem a linha
+        sens = $(if ($null -ne $op.mnk.sens -and "$($op.mnk.sens)" -ne '') { [double]$op.mnk.sens } else { $null })
+        senspadrao = $(if ($op.mnk.sens_padrao) { [double]$op.mnk.sens_padrao } else { $null })
         fgmodo = $fgModo; fgtipo = $(switch ($fgModo) { 'nvidia' { 'DLSS Frame Generation (NVIDIA)' } 'fsr' { 'FSR 3 da AMD' } default { '' } })
-        disco = $j.disco
+        disco = $j.disco; req = $j.req   # req{vram_mb, ram_gb, abaixo_min, aviso}: opcional (se o kit um dia mandar, vale o dele)
         # padrao do kit (nomes do -Jogar) no formato das opções do launcher; $null se o kit não mandou
         padrao = $(if ($j.padrao) { $p = $j.padrao; [ordered]@{ Console = ([string]$p.Perfil).ToUpper(); RT = [string]$p.RT; Upscaling = [string]$p.Upscaling
                     FG = $(if ($p.FG -and $p.FG -ne 'off') { '1' } else { '0' }); FGDebug = [string]$p.FGDebug; Som = [string]$p.Som; Mnk = [string]$p.Mnk } } else { $null })
@@ -188,7 +203,7 @@ function Get-OpcoesKit {
     if ($script:OpcPronto) { return $script:OpcCache }
     if ($script:NaJanela) { [void](Receive-OpcoesKit); if ($script:OpcPronto) { return $script:OpcCache }; Request-OpcoesKit; return $null }
     # fora da janela (-Simular): pergunta direto, uma vez
-    $s = @(); try { $s = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -JogarOpcoes 2>$null } catch {}
+    $s = @(); try { $s = Invoke-WorkerUtf8 @('-JogarOpcoes') } catch {}
     $script:OpcCache = Read-JogarOpcoes $s; $script:OpcPronto = $true; $script:OpcCache
 }
 # ---- atualização do kit ao abrir (kit 21; contrato da sessão do kit): "worker.ps1 -Atualizar verificar|aplicar".
@@ -408,7 +423,7 @@ function Get-EstadoPacotes {
         elseif (-not $L.TemComponentes) { $kitPorque = 'este kit ainda não baixa componentes pelo launcher (chega numa atualização do kit)' }
         else {
             try {
-                $saida = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Componentes 2>$null
+                $saida = Invoke-WorkerUtf8 @('-Componentes')
                 $j = @($saida) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
                 if ($j) { $kitJ = $j | ConvertFrom-Json }
             } catch {}
@@ -442,18 +457,28 @@ function Get-TextoPacote($pac, $e) {
     $t
 }
 
-# Multiplayer disponível aqui? Devolve '' se sim, senão o motivo.
-function Get-MpFalta {
+# Multiplayer disponível aqui? Devolve '' se sim, senão o motivo. PC local: $modo 'bot' (teste v2 neste PC) ou 'online'.
+function Get-MpFalta([string]$modo = 'online') {
     if ($L.Tipo -eq 'kit') {
         if (-not $L.TemNomeOnline) { return 'este kit é antigo para o launcher (entre na fila de testes uma vez para ele se atualizar)' }
         if ($L.TemAbrir) { $a = Get-EstadoAgente; if ($a -and $a.classe -eq 'aberta') { return 'multiplayer só para convidados por enquanto' } }
         return ''
     }
-    if (-not $L.MpScript) { return 'o multiplayer não está configurado neste PC' }
-    $f = @(@($L.MpScript) + $L.MpPreciso | Where-Object { -not (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    if ($modo -eq 'bot') {
+        if (-not $L.MpScriptBot) { return 'o teste com bot não está configurado neste PC (MpScriptBot)' }
+        $f = @(@($L.MpScriptBot) + $L.MpPrecisoBot | Where-Object { -not (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    } else {
+        if (-not $L.MpScript) { return 'o multiplayer não está configurado neste PC' }
+        $f = @(@($L.MpScript) + $L.MpPreciso | Where-Object { -not (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    }
     if ($f) { return "faltam arquivos do multiplayer: $($f -join ', ')" }
     ''
 }
+# Online no PC local: v2 quando existir o arquivo do servidor v2 (o jogar-online.ps1 lê o endereço dele), senão v1 (relay).
+function Test-OnlineV2 { [bool]($L.MpServidorV2 -and (Test-Path -LiteralPath $L.MpServidorV2)) }
+# Argumentos do bot no teste com bot (só os seguros: a pé, -Carro, -EntraSai; nada de -CarroNovo/-Novo/-Roupa/-Porta/-Natives).
+function Get-ArgsBot([string]$mpBot) { switch ($mpBot) { 'carro' { @('-Carro') } 'entrasai' { @('-EntraSai') } default { @() } } }
+function Get-TextoBot([string]$mpBot) { switch ($mpBot) { 'carro' { 'de carro' } 'entrasai' { 'entrando e saindo do carro' } default { 'a pé' } } }
 
 # Fila de testes = o agente do kit (o mesmo do iniciar.cmd). Só existe no layout kit; o estado vem de
 # "worker.ps1 -Agente estado" (uma linha JSON, sem rede). $env:LAUNCHER_ESTADO_FINGIDO (JSON) só para -Simular/testes.
@@ -463,7 +488,7 @@ function Get-EstadoAgente {
     if ($script:EstadoCache -and ((Get-Date) - $script:EstadoCacheEm).TotalSeconds -lt 3) { return $script:EstadoCache }
     $r = $null
     try {
-        $saida = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Agente estado 2>$null
+        $saida = Invoke-WorkerUtf8 @('-Agente', 'estado')
         $j = @($saida) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
         if ($j) { $r = $j | ConvertFrom-Json }
     } catch {}
@@ -627,7 +652,7 @@ function Get-EstadoPreparoKit([switch]$Agora) {
     if ($env:LAUNCHER_PREPARO_FINGIDO) { return ($env:LAUNCHER_PREPARO_FINGIDO | ConvertFrom-Json) }
     if (-not $Agora -and $script:PrepKitCache -and ((Get-Date) - $script:PrepKitEm).TotalSeconds -lt 2) { return $script:PrepKitCache }
     $r = $null
-    try { $s = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -PrepararJogo estado 2>$null
+    try { $s = Invoke-WorkerUtf8 @('-PrepararJogo', 'estado')
           $j = @($s) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1; if ($j) { $r = $j | ConvertFrom-Json } } catch {}
     $script:PrepKitCache = $r; $script:PrepKitEm = Get-Date; $r
 }
@@ -728,7 +753,22 @@ function Format-Eta($r) {
 # arquivo ao abrir: vale na próxima vez. Não grava com o jogo DA PESSOA aberto (medições das sessões não contam).
 $SensPadrao = 0.135; $SensMin = 0.03; $SensMax = 0.40; $SensPasso = 0.005
 $RegexSens = '(?m)^([ \t]*Sensitivity[ \t]*=[ \t]*)([0-9]*\.?[0-9]+)'
+# Só a resposta JÁ recebida do -JogarOpcoes: não recolhe nem pede de novo (quem recolhe é o relógio, que então redesenha
+# a janela; recolher no meio de um desenho deixava a tela em "o kit não respondeu").
+function Get-OpcoesKitPronto {
+    if ($L.Tipo -ne 'kit' -or -not $L.TemOpcoes) { return $null }
+    if ($env:LAUNCHER_OPCOES_FINGIDO -or -not $script:NaJanela) { return (Get-OpcoesKit) }
+    if ($script:OpcPronto) { $script:OpcCache } else { $null }
+}
+function Get-SensPadrao {   # o kit pode mandar o padrão dele (mnk.sens_padrao); senão o do launcher
+    if ($L.Tipo -eq 'kit') { $k = Get-OpcoesKitPronto; if ($k -and $k.senspadrao) { return [double]$k.senspadrao } }
+    $SensPadrao
+}
 function Get-SensMnk {
+    if ($L.Tipo -eq 'kit') {   # kit: o arquivo de teclas é do kit; o valor vem do -JogarOpcoes (ou da última gravação)
+        if ($null -ne $script:SensKitGravado) { return $script:SensKitGravado }
+        $k = Get-OpcoesKitPronto; if ($k) { return $k.sens }; return $null
+    }
     $ini = Get-MnkIniPara $L.ExeUnico; if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { return $null }
     try { $m = [regex]::Match([IO.File]::ReadAllText($ini, [Text.Encoding]::UTF8), $RegexSens)
           if ($m.Success) { return [double]::Parse($m.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture) } } catch {}
@@ -793,8 +833,41 @@ function Test-ArquivoTeclas([string]$ini, [bool]$temVeiculo, [bool]$temMenu = $f
     [pscustomobject]$r
 }
 
+# Kit com "worker.ps1 -Sensibilidade <n>" (contrato com a sessão do kit, 02/12): o worker troca só a linha Sensitivity do
+# bindings.ini do kit, limita a faixa, recusa com o jogo aberto e responde UMA linha JSON {ok, sens} | {ok:false, porque}.
+# Na janela roda em segundo plano (Start-SensKit + Receive-SensKit no relógio curto); fora dela, direto.
+function Read-SensKit([string[]]$linhas) {
+    $j = @($linhas) | Where-Object { "$_".TrimStart().StartsWith('{') } | Select-Object -Last 1
+    if (-not $j) { return 'o kit não respondeu' }
+    try { $o = $j | ConvertFrom-Json } catch { return 'resposta do kit ilegível' }
+    if (-not $o.ok) { return $(if ($o.porque) { [string]$o.porque } else { 'o kit recusou' }) }
+    if ($null -ne $o.sens) { $script:SensKitGravado = [double]$o.sens }
+    ''
+}
+function Start-SensKit([double]$v) {
+    if ($script:SensJob -and -not $script:SensJob.Proc.HasExited) { $script:SensPendente = $v; return '' }   # grava o último depois
+    $txtV = $v.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+    $f = Join-Path $env:TEMP "launcher-sens-$PID.txt"; Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue
+    try { $p = Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $L.Raiz -RedirectStandardOutput $f -PassThru -ErrorAction Stop -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($L.Worker)`"", '-Sensibilidade', $txtV)
+          try { [void]$p.Handle } catch {}; $script:SensJob = [pscustomobject]@{ Proc = $p; Arq = $f; Valor = $v }; '' } catch { "não consegui chamar o kit: $($_.Exception.Message)" }
+}
+# $null enquanto não terminou; senão '' (gravou) ou o motivo.
+function Receive-SensKit {
+    $jb = $script:SensJob; if (-not $jb -or -not $jb.Proc.HasExited) { return $null }
+    $script:SensJob = $null; $txt = @()
+    try { $b = [IO.File]::ReadAllBytes($jb.Arq)
+          $s = try { (New-Object Text.UTF8Encoding($false, $true)).GetString($b) } catch { [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage).GetString($b) }
+          $txt = $s -split "`r?`n" } catch {}
+    Remove-Item -LiteralPath $jb.Arq -ErrorAction SilentlyContinue
+    Read-SensKit $txt
+}
 # Devolve '' se gravou, senão o motivo.
 function Set-SensMnk([double]$v) {
+    if ($L.Tipo -eq 'kit') {
+        if (-not $L.TemSens) { return 'este kit ainda não grava a velocidade' }
+        $s = @(); try { $s = Invoke-WorkerUtf8 @('-Sensibilidade', $v.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)) } catch {}
+        return (Read-SensKit $s)
+    }
     $ini = Get-MnkIniPara $L.ExeUnico; if (-not $ini -or -not (Test-Path -LiteralPath $ini)) { return 'não achei o arquivo de teclas' }
     # só o jogo da pessoa lê o arquivo de teclas (as medições não usam mouse e teclado): recusa só quando é ela jogando
     # (trinco "usuario jogando…", que o launcher e os jogar-*.ps1 gravam)
@@ -818,6 +891,7 @@ function Set-SensMnk([double]$v) {
 
 # ================================================================ perfil sugerido (só sugestão; nunca troca sozinho)
 function Get-Memorias {
+    if ($env:LAUNCHER_MEM_FINGIDA) { $v = $env:LAUNCHER_MEM_FINGIDA -split ','; return [pscustomobject]@{ VramGB = [double]$v[0]; RamGB = [double]$v[1] } }   # testes: "vram,ram" em GB
     $ram = 0; try { $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 1) } catch {}
     $vram = 0
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -825,6 +899,18 @@ function Get-Memorias {
         if ($v -is [byte[]]) { $b = New-Object byte[] 8; [Array]::Copy($v, $b, [Math]::Min(8, $v.Length)); $v = [BitConverter]::ToUInt64($b, 0) }
         if ($v) { $g = [math]::Round([double]$v / 1GB, 1); if ($g -gt $vram) { $vram = $g } } }
     [pscustomobject]@{ RamGB = $ram; VramGB = $vram }
+}
+# Aviso de requisitos (kit 22, combinado com a sessão do kit): abaixo do que já foi testado (placa de 8 GB, 32 GB de RAM)
+# o jogo pode ficar muito lento ou perder a placa. Não bloqueia. Se o kit mandar req{abaixo_min, aviso} no -JogarOpcoes,
+# vale o dele; senão, a leitura daqui (margem: < 7,5 GiB de vídeo ou < 30 GiB de RAM; VRAM ilegível = não avisa).
+function Get-AvisoRequisitos {
+    $k = Get-OpcoesKit
+    if ($k -and $k.req) { if ($k.req.abaixo_min) { return $(if ($k.req.aviso) { [string]$k.req.aviso } else { 'Atenção: o seu PC está abaixo do que já testamos.' }) } else { return '' } }
+    if (-not $script:Mem) { $script:Mem = Get-Memorias }
+    $m = $script:Mem
+    if ($m.VramGB -le 0) { return '' }
+    if ($m.VramGB -ge 7.5 -and $m.RamGB -ge 30) { return '' }
+    "Atenção: o seu PC está abaixo do que já testamos (placa de 8 GB, 32 GB de RAM). O jogo pode ficar muito lento ou fechar sozinho. Você pode tentar mesmo assim.`r`nEste PC: $([math]::Round($m.VramGB)) GB de vídeo, $([math]::Round($m.RamGB)) GB de RAM."
 }
 function Get-TextoPerfil {
     if (-not $script:Mem) { $script:Mem = Get-Memorias }
@@ -834,6 +920,8 @@ function Get-TextoPerfil {
 }
 
 # ================================================================ textos
+$TxtRedeMpBot = 'Teste neste PC: nada sai deste PC. O servidor do multiplayer e o bot rodam aqui mesmo (127.0.0.1, só dentro do PC); o bot aparece ao seu lado e segue você. Fechar o jogo encerra o servidor e o bot.'
+$TxtExMpBot = 'Experimental (multiplayer v2): um personagem aparece perto (o primeiro pode levar alguns segundos) e acompanha você. De carro, o bot usa um carro PARADO perto de você; se não houver nenhum, ele não aparece.'
 $TxtRedeMp = 'Este é o único modo que usa a rede: enquanto o jogo estiver aberto, o seu nome e a posição/velocidade do seu personagem (10 vezes por segundo) vão para o servidor do multiplayer do projeto, que só repassa aos outros jogadores. Em Jogar e na fila de testes o jogo roda sem rede.'
 $TxtKitServidor = 'O kit, em qualquer modo, fala com o servidor de testes do projeto: pega a versão a usar e, quando o jogo fecha, manda o registro da sessão (sem arquivos seus).'
 $TxtFilaApoio = 'Empresta este PC para rodar medições do projeto enquanto você não joga.'
@@ -895,7 +983,8 @@ function Get-Resumo($r) {
     }
     $c = Get-Chamada $o
     $img = switch ($o.Upscaling) { 'propria' { 'escala própria 2/3' } 'cheia' { 'resolução cheia' } 'quality' { 'DLSS Qualidade' } 'balanced' { 'DLSS Equilibrado' } 'performance' { 'DLSS Desempenho' } }
-    $t = "$(if ($o.Modo -eq 'multiplayer') {"MULTIPLAYER como '$($o.Nome)' · "})Series $($o.Console) · $img · ray tracing $(if ($o.RT -eq '1') {'LIGADO'} else {'desligado'}) · som $(if ($c.ComSom) {'ligado'} else {'mudo'})"
+    $mpT = if ($o.MpModo -eq 'bot') { "TESTE COM BOT ($(Get-TextoBot $o.MpBot)), sem rede" } else { "MULTIPLAYER ONLINE $(if (Test-OnlineV2) {'v2'} else {'v1'})" }
+    $t = "$(if ($o.Modo -eq 'multiplayer') {"$mpT como '$($o.Nome)' · "})Series $($o.Console) · $img · ray tracing $(if ($o.RT -eq '1') {'LIGADO'} else {'desligado'}) · som $(if ($c.ComSom) {'ligado'} else {'mudo'})"
     if ($o.FG -eq '1') { $t += "`r`nGeração de quadros 2x: $($r.Suporte.FgTipo)$(if ($o.FGDebug -eq '1') {' · fps real × gerado no título'})" }
     if ($o.Chao -eq '1') { $t += ' · CHÃO ALTERNATIVO (experimental: risco de perder a placa na entrada do mundo)' }
     if ($o.Mnk -eq '1') { $t += ' · mouse e teclado (cursor preso; Alt-Tab solta)' }
@@ -908,6 +997,10 @@ function Get-Resumo($r) {
 function Format-Simulacao($r) {
     $o = $r.Opcoes
     $linhas = @("Layout:   $($L.Tipo)$(if ($L.Tipo -eq 'kit') {" (kit $($L.Versao), pasta $($L.Raiz))"})", "Modo:     $($o.Modo)")
+    if ($o.Modo -in 'jogar', 'multiplayer', 'ajudar') {
+        $avR = Get-AvisoRequisitos
+        $linhas += "Requisitos: $(if ($avR) {"ABAIXO do testado: antes de $(if ($o.Modo -eq 'ajudar') {'entrar na fila'} else {'jogar'}) a janela pergunta [$(if ($o.Modo -eq 'ajudar') {'Entrar'} else {'Jogar'}) mesmo assim | Cancelar] (uma vez por abertura): " + ($avR -replace "`r`n", ' ')} else {'ok (sem aviso)'})"
+    }
     if ($o.Modo -eq 'componentes') {
         $ps = Get-EstadoPacotes
         foreach ($pac in $Pacotes.Values) {
@@ -937,7 +1030,7 @@ function Format-Simulacao($r) {
         }
         if (-not $L.TemAtualizar) { $linhas += 'Atualizar: este kit ainda não se atualiza pelo launcher (chega no kit 21).'; return $linhas -join "`r`n" }
         if ($env:LAUNCHER_ATUALIZAR_FINGIDO) { $script:AtuInfo = $env:LAUNCHER_ATUALIZAR_FINGIDO | ConvertFrom-Json }
-        else { $s = @(); try { $s = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $L.Worker -Atualizar verificar 2>$null } catch {}; $script:AtuInfo = Read-LinhaJson $s }
+        else { $s = @(); try { $s = Invoke-WorkerUtf8 @('-Atualizar', 'verificar') } catch {}; $script:AtuInfo = Read-LinhaJson $s }
         Set-DecisaoAtualizacao
         $linhas += "Verificar: powershell -File '$($L.Worker)' -Atualizar verificar   (na janela: em segundo plano, teto de $TetoVerificar s)"
         $linhas += "Resposta: $(if ($script:AtuInfo) {$script:AtuInfo | ConvertTo-Json -Compress} else {'(nenhuma)'})"
@@ -1009,9 +1102,12 @@ function Format-Simulacao($r) {
         return $linhas -join "`r`n"
     }
     if ($o.Modo -eq 'multiplayer') {
-        $f = Get-MpFalta; if ($f) { $linhas += "Indisponível: $f."; return $linhas -join "`r`n" }
+        $bot = $L.Tipo -eq 'local' -and $o.MpModo -eq 'bot'
+        $f = Get-MpFalta $(if ($bot) { 'bot' } else { 'online' }); if ($f) { $linhas += "Indisponível: $f."; return $linhas -join "`r`n" }
         if ($o.Nome -notmatch $RegexNome) { $linhas += "Nome inválido: '$($o.Nome)' (1 a 24 letras sem acento, números, espaço, _ ou -)."; return $linhas -join "`r`n" }
-        $linhas += "Nome:     $($o.Nome)"; $linhas += "Aviso:    $TxtRedeMp"
+        $linhas += "Nome:     $($o.Nome)"
+        if ($L.Tipo -eq 'local') { $linhas += "Como:     $(if ($bot) {"testar neste PC com bot ($(Get-TextoBot $o.MpBot)), multiplayer v2"} else {"online, $(if (Test-OnlineV2) {'v2 (servidor do arquivo MpServidorV2)'} else {'v1 (relay; ainda não há servidor v2)'})"})" }
+        $linhas += "Aviso:    $(if ($bot) {$TxtRedeMpBot} else {$TxtRedeMp})"
     }
     if ($L.Tipo -eq 'kit') {
         $ko = Test-KitOpcoes
@@ -1029,7 +1125,16 @@ function Format-Simulacao($r) {
     $c = Get-Chamada $o
     $linhas += @("Exe:      $($c.Exe)", "Build:    $($c.Build)", "Console:  $($c.Console)", "Som:      $(if ($c.ComSom) {'ligado (-ComSom)'} else {'mudo'})")
     $linhas += "Comando:  & $($L.Testar) -SemTeclas$(if ($c.ComSom) {' -ComSom'}) -Segundos 14400 -Nome 'jogo-usuario-launcher' -Console '$($c.Console)' -Exe '$($c.Exe)' -Extra `$z -Print @()"
-    if ($o.Modo -eq 'multiplayer') { $linhas += "Depois:   quando o victory.exe carregar a imagem do jogo: & '$($L.MpScript)' -Nome '$($o.Nome)'   (segredo lido pelo próprio script; log em $($L.MpLog))" }
+    if ($o.Modo -eq 'multiplayer') {
+        $linhas += "Depois:   quando o victory.exe carregar a imagem do jogo (oculto, registro em $($L.MpLog)):"
+        if ($o.MpModo -eq 'bot') {
+            $linhas += "          & '$($L.MpScriptBot)' -Nome '$($o.Nome)'$(((Get-ArgsBot $o.MpBot) | ForEach-Object { " $_" }) -join '') -Parar '<arquivo de parada>' -EsperaPos 600"
+            $linhas += '          (servidor v2 e bot locais; o bot entra quando o cliente informar a sua posição; segredo temporário lido e apagado pelo próprio script)'
+            $linhas += 'Fim:      ao fechar o jogo, o launcher cria o arquivo de parada e o script encerra: g6mp-ghost.off, bot, servidor e segredo temporário'
+        } else {
+            $linhas += "          & '$($L.MpScript)' -Nome '$($o.Nome)'$(if (Test-OnlineV2) {' -Protocolo 2'})   (segredo e endereço lidos pelo próprio script)"
+        }
+    }
     foreach ($n in $r.Notas) { $linhas += "Ajuste:   $n" }
     $av = Get-AvisoHdd; if ($av) { $linhas += "Aviso:    $av" }
     $linhas += "Variáveis ($($c.Extra.Count)):"
@@ -1131,7 +1236,7 @@ function Start-Acao($o) {
         return ''
     }
     if ($o.Modo -eq 'multiplayer') {
-        $f = Get-MpFalta; if ($f) { return "Multiplayer indisponível: $f." }
+        $f = Get-MpFalta $(if ($L.Tipo -eq 'local' -and $o.MpModo -eq 'bot') { 'bot' } else { 'online' }); if ($f) { return "Multiplayer indisponível: $f." }
         if ($o.Nome -notmatch $RegexNome) { return 'Escolha um nome de 1 a 24 caracteres: letras sem acento, números, espaço, _ ou -.' }
     }
     if ($L.Tipo -eq 'kit') {
@@ -1200,7 +1305,16 @@ if ($InjetarMp) {
         $q = Get-Process victory -ErrorAction SilentlyContinue | Select-Object -First 1
         $ok = $false; if ($q) { try { $ok = [bool](@($q.Modules) | Where-Object { $_.ModuleName -like 'victory-image*' }) } catch {} }
         if ($ok) {
-            try { & $L.MpScript -Nome $Nome *>&1 | ForEach-Object { Write-Mp $_ } } catch { Write-Mp "falhou: $($_.Exception.Message)" }
+            try {
+                if ($MpModo -eq 'bot') {
+                    # teste v2 neste PC: servidor e bot locais; o script fica rodando até o arquivo de parada (o jogo fechou)
+                    $ab = Get-ArgsBot $MpBot
+                    Write-Mp "teste com bot ($(Get-TextoBot $MpBot)): $($L.MpScriptBot) $($ab -join ' ')"
+                    # injeta ainda no carregamento: espera até 10 min o cliente informar a posição (= já no mundo) antes do bot
+                    & $L.MpScriptBot -Nome $Nome @ab -Parar $PararMp -EsperaPos 600 *>&1 | ForEach-Object { Write-Mp $_ }
+                } elseif (Test-OnlineV2) { Write-Mp 'online v2'; & $L.MpScript -Nome $Nome -Protocolo 2 *>&1 | ForEach-Object { Write-Mp $_ } }
+                else { Write-Mp 'online v1 (relay)'; & $L.MpScript -Nome $Nome *>&1 | ForEach-Object { Write-Mp $_ } }
+            } catch { Write-Mp "falhou: $($_.Exception.Message)" }
             return
         }
         Start-Sleep -Seconds 2
@@ -1218,13 +1332,19 @@ if ($Executar) {
         if (Get-Process victory -ErrorAction SilentlyContinue) { 'Outro victory.exe abriu agora: não abro por cima.'; Read-Host 'Enter para fechar'; return }
         Format-Simulacao $r
         ''
+        $pararMp = ''
         if ($r.Opcoes.Modo -eq 'multiplayer') {
-            Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-InjetarMp', '-Token', $Token, '-Nome', "`"$($r.Opcoes.Nome)`"") | Out-Null
-            "Multiplayer: entra sozinho quando o jogo carregar (registro em $($L.MpLog))."
+            $pararMp = Join-Path $env:TEMP "launcher-mp-parar-$Token.txt"; Remove-Item -LiteralPath $pararMp -ErrorAction SilentlyContinue
+            Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-InjetarMp', '-Token', $Token,
+                '-Nome', "`"$($r.Opcoes.Nome)`"", '-MpModo', $r.Opcoes.MpModo, '-MpBot', $r.Opcoes.MpBot, '-PararMp', "`"$pararMp`"") | Out-Null
+            "Multiplayer ($(if ($r.Opcoes.MpModo -eq 'bot') {"teste neste PC com bot $(Get-TextoBot $r.Opcoes.MpBot)"} else {'online'})): entra sozinho quando o jogo carregar (registro em $($L.MpLog))."
         }
         $p = @{ SemTeclas = $true; ComSom = $c.ComSom; Segundos = 14400; Nome = 'jogo-usuario-launcher'; Console = $c.Console; Exe = $c.Exe; Extra = $c.Extra; Print = @() }
         & $L.Testar @p
-    } finally { Unlock-Placa $Token }
+    } finally {
+        if ($pararMp) { try { Set-Content -LiteralPath $pararMp -Value (Get-Date -Format s) } catch {} }   # o jogo fechou: encerra o teste com bot (servidor, bot, cliente)
+        Unlock-Placa $Token
+    }
     if (((Get-Date) - $inicio).TotalSeconds -lt 90) { ''; 'O jogo fechou rápido demais — veja as mensagens acima.'; Read-Host 'Enter para fechar' }
     return
 }
@@ -1332,6 +1452,19 @@ $dNome = New-Dica $tM 150 40 400
 $lMpAv = New-Ctl Label $tM 10 68 552 96 $TxtRedeMp; $lMpAv.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
 $lMpEx = New-Ctl Label $tM 10 170 552 64 'Experimental: o outro jogador aparece para você como o NPC mais próximo, deslizando até a posição recebida, sem animação própria. Os dois precisam estar jogando ao mesmo tempo.'
 $lMpOp = New-Ctl Label $tM 10 240 552 60 ''; $lMpOp.ForeColor = $cinza
+# PC local: como jogar o multiplayer (o kit não muda: lá é sempre o online do kit)
+$gMp = New-Ctl GroupBox $tM 4 66 562 132 'Como jogar'
+$rMpBot = New-Ctl RadioButton $gMp 12 22 540 24 'Testar neste PC (com bot): servidor e bot aqui mesmo, sem rede'
+$rMpOnl = New-Ctl RadioButton $gMp 12 48 540 24 'Online (servidor do projeto)'
+# as opções do bot num painel próprio: botões de opção do mesmo contêiner se excluem entre si
+$pBot = New-Object System.Windows.Forms.Panel; $pBot.Location = New-Object System.Drawing.Point(28, 72); $pBot.Size = New-Object System.Drawing.Size(526, 28); $gMp.Controls.Add($pBot)
+$lMpBot = New-Ctl Label $pBot 4 6 70 22 'O bot:'
+$rBotPe = New-Ctl RadioButton $pBot 76 4 90 24 'a pé'
+$rBotCarro = New-Ctl RadioButton $pBot 168 4 110 24 'de carro'
+$rBotES = New-Ctl RadioButton $pBot 280 4 240 24 'entra e sai do carro'
+$dMpBot = New-Dica $gMp 32 102 520
+$gMp.Visible = $L.Tipo -eq 'local'
+if ($L.Tipo -eq 'local') { $lMpAv.Top = 204; $lMpAv.Height = 80; $lMpEx.Top = 288; $lMpEx.Height = 56; $lMpOp.Top = 348; $lMpOp.Height = 40 }
 
 # ---- aba Componentes opcionais
 New-Ctl Label $tCo 10 8 552 78 'Peças dos fabricantes de placa de vídeo que o jogo usa para DLSS e geração de quadros. Elas não vêm com o projeto: cada PC baixa a sua cópia direto da conta oficial do fabricante, só quando você clica em Baixar e aceita a licença dele. A versão é fixa; o arquivo e a assinatura digital são conferidos e, se algo não bater, nada fica instalado.' | Out-Null
@@ -1383,8 +1516,11 @@ $bJ = New-Ctl Button $f 16 766 400 52 'JOGAR'; $bJ.Font = New-Object System.Draw
 $bJ.BackColor = [System.Drawing.Color]::FromArgb(30, 140, 60); $bJ.ForeColor = [System.Drawing.Color]::White; $bJ.FlatStyle = 'Flat'
 $bS = New-Ctl Button $f 428 766 156 52 'Só mostrar o comando'
 $lSt = New-Ctl Label $f 16 822 570 22 ''; $lSt.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
-# No kit não há a linha da velocidade da câmera (o arquivo de teclas é deste PC): fecha o vão de 48 px.
-if ($L.Tipo -eq 'kit') {
+# Kit sem "-Sensibilidade" no worker: não há a linha da velocidade da câmera; fecha o vão de 48 px. Com ela, a linha
+# fica (sem "Editar teclas": o arquivo de teclas é do kit e a atualização o repõe).
+$script:LinhaSens = $L.Tipo -eq 'local' -or ($L.Tipo -eq 'kit' -and $L.TemSens)
+if ($L.Tipo -eq 'kit' -and $L.TemSens) { $bSensP.Left = $bTec.Left; $bTec.Visible = $false }
+if ($L.Tipo -eq 'kit' -and -not $L.TemSens) {
     $dy = 48
     $gC.Height -= $dy; $dPerfil.Top = 76
     foreach ($c in $gI, $gF, $gV) { $c.Top -= $dy }
@@ -1401,7 +1537,7 @@ $tt.SetToolTip($rD, 'DLSS desenhando a 1/2 da resolução: mais fps, imagem mais
 $tt.SetToolTip($cRT, 'Liga os shaders de ray tracing que a receita normal corta. Muito mais pesado.')
 $tt.SetToolTip($cFG, 'Cria um quadro extra entre cada dois: dobra o fps mostrado. RTX 40/50: o da NVIDIA; outras RTX: o FSR 3 da AMD.')
 $tt.SetToolTip($cCh, 'EXPERIMENTAL, só neste PC (nunca no kit): VICTORY_REMAP_SYNC=0, para o chão que some ao andar muito. Risco medido: pode perder a placa de vídeo na entrada do mundo (34 de 115 vezes sem o sync, em outro fork) e faz decalques piscarem. Deixe desligado. A correção definitiva (VICTORY_REMAP_SYNC_MS) vira padrão quando entrar na build única.')
-$tt.SetToolTip($cMnk, 'Joga com mouse e teclado em vez de controle (teclas no arquivo de teclas deste PC). Com isto ligado o cursor fica preso na janela do jogo; Alt-Tab solta.')
+$tt.SetToolTip($cMnk, "Joga com mouse e teclado em vez de controle (teclas no arquivo de teclas $(if ($L.Tipo -eq 'kit') { 'do kit' } else { 'deste PC' })). Com isto ligado o cursor fica preso na janela do jogo; Alt-Tab solta.")
 $tt.SetToolTip($tbSens, 'Quanto a câmera gira por movimento do mouse (linha Sensitivity do arquivo de teclas). Grava sozinho ao soltar o controle; vale na próxima vez que abrir o jogo.')
 $tt.SetToolTip($bTec, 'Abre o arquivo de teclas no Bloco de Notas. Edite com o jogo fechado.')
 $tt.SetToolTip($bSensP, "Volta a velocidade da câmera para $SensPadrao (não mexe nas teclas).")
@@ -1421,6 +1557,8 @@ function Get-DaJanela {
     $o.Build = if ($rDl.Checked) { 'dlss' } else { 'jogavel' }
     $o.Chao = if ($cCh.Checked) { '1' } else { '0' }
     $o.Mnk = if ($cMnk.Checked) { '1' } else { '0' }
+    $o.MpModo = if ($rMpOnl.Checked) { 'online' } else { 'bot' }
+    $o.MpBot = if ($rBotCarro.Checked) { 'carro' } elseif ($rBotES.Checked) { 'entrasai' } else { 'pe' }
     $o.Nome = $tNome.Text.Trim()
     $o
 }
@@ -1431,6 +1569,8 @@ function Set-NaJanela($o) {
     $cFG.Checked = $o.FG -eq '1'; $cFD.Checked = $o.FGDebug -eq '1'; $cSom.Checked = $o.Som -eq '1'
     $rJ.Checked = $o.Build -ne 'dlss'; $rDl.Checked = $o.Build -eq 'dlss'; $cCh.Checked = $o.Chao -eq '1'
     $cMnk.Checked = $o.Mnk -eq '1'
+    $rMpOnl.Checked = $o.MpModo -eq 'online'; $rMpBot.Checked = $o.MpModo -ne 'online'
+    $rBotCarro.Checked = $o.MpBot -eq 'carro'; $rBotES.Checked = $o.MpBot -eq 'entrasai'; $rBotPe.Checked = $o.MpBot -notin 'carro', 'entrasai'
 }
 function Update-Janela($quem) {
     if ($script:ocupado) { return }; $script:ocupado = $true
@@ -1466,10 +1606,21 @@ function Update-Janela($quem) {
         $mf = Get-MnkFalta
         $cMnk.Enabled = -not $mf
         $cMnk.Text = if ($mf) { "Mouse e teclado — $mf" } else { 'Mouse e teclado (o cursor fica preso no jogo; Alt-Tab solta)' }
-        # velocidade da câmera: só no PC local, com o arquivo de teclas e o mouse e teclado disponível
-        $temSens = $L.Tipo -eq 'local' -and -not $mf
-        foreach ($c in $lSens, $tbSens, $lSensV, $bTec, $bSensP, $dSens) { $c.Visible = $L.Tipo -eq 'local' }
+        # velocidade da câmera: PC local (arquivo de teclas deste PC) ou kit com -Sensibilidade, com o mouse e teclado disponível
+        $temSens = $script:LinhaSens -and -not $mf
+        foreach ($c in $lSens, $tbSens, $lSensV, $bSensP, $dSens) { $c.Visible = $script:LinhaSens }
+        $bTec.Visible = $L.Tipo -eq 'local'
         foreach ($c in $lSens, $tbSens, $lSensV, $bTec, $bSensP) { $c.Enabled = $temSens }
+        if ($L.Tipo -eq 'kit' -and $L.TemSens -and -not $script:SensMexendo -and -not $script:SensMsg) {
+            $sv = Get-SensMnk
+            if ($null -ne $sv) { $script:SensCarregando = $true; $tbSens.Value = [Math]::Min($tbSens.Maximum, [Math]::Max($tbSens.Minimum, [int][Math]::Round($sv / $SensPasso))); $script:SensCarregando = $false
+                                 $lSensV.Text = $sv.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture) }
+            $dSens.ForeColor = $cinza
+            $dSens.Text = if ($mf) { '' } elseif (-not (Get-OpcoesKitPronto)) { 'Esperando o kit dizer a velocidade atual…' }
+                          elseif ($null -eq $sv) { 'O arquivo de teclas do kit não tem a linha Sensitivity: mover o controle acrescenta.' }
+                          else { "Padrão $((Get-SensPadrao).ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)). Maior = gira mais rápido. Vale na próxima vez que abrir o jogo." }
+            if ($tt) { $tt.SetToolTip($dSens, $dSens.Text) }
+        }
         if ($L.Tipo -eq 'local' -and -not $script:SensMexendo) {
             $sv = Get-SensMnk
             if ($null -ne $sv) { $script:SensCarregando = $true; $tbSens.Value = [Math]::Min($tbSens.Maximum, [Math]::Max($tbSens.Minimum, [int][Math]::Round($sv / $SensPasso))); $script:SensCarregando = $false
@@ -1511,7 +1662,16 @@ function Update-Janela($quem) {
         }
         if ($ko) { $dPerfil.Text = Get-TextoPerfil }
         # multiplayer
-        $mpFalta = Get-MpFalta
+        $mpBot = $L.Tipo -eq 'local' -and $r.Opcoes.MpModo -eq 'bot'
+        $mpFalta = Get-MpFalta $(if ($mpBot) { 'bot' } else { 'online' })
+        if ($L.Tipo -eq 'local') {
+            foreach ($c in $lMpBot, $rBotPe, $rBotCarro, $rBotES) { $c.Enabled = $mpBot }
+            $rMpOnl.Text = "Online (servidor do projeto, $(if (Test-OnlineV2) {'v2'} else {'v1'}))"
+            $dMpBot.Text = if (-not $mpBot) { '' } elseif ($r.Opcoes.MpBot -eq 'pe') { 'O bot anda ao seu lado e segue você.' } else { 'O bot usa um carro PARADO perto de você; sem carro por perto, ele não aparece.' }
+            $lMpAv.Text = if ($mpBot) { $TxtRedeMpBot } else { $TxtRedeMp }
+            $lMpAv.ForeColor = if ($mpBot) { [System.Drawing.Color]::FromArgb(30, 120, 50) } else { [System.Drawing.Color]::FromArgb(170, 60, 0) }
+            $lMpEx.Text = if ($mpBot) { $TxtExMpBot } else { 'Experimental: o outro jogador aparece para você como o NPC mais próximo, deslizando até a posição recebida, sem animação própria. Os dois precisam estar jogando ao mesmo tempo.' }
+        }
         $tNome.Enabled = -not $mpFalta
         $dNome.Text = if ($mpFalta) { "Indisponível: $mpFalta." } elseif ($r.Opcoes.Nome -notmatch $RegexNome) { 'Letras sem acento, números, espaço, _ ou - (até 24).' } else { 'É o nome que os outros jogadores veem.' }
         $lMpOp.Text = if ($ko) { "Usa as opções escolhidas na aba Jogar. $TxtKitServidor" } elseif ($kit) { $TxtKitServidor } else { 'Usa a versão e as opções escolhidas na aba Jogar.' }
@@ -1534,7 +1694,7 @@ function Update-Janela($quem) {
         switch ($r.Opcoes.Modo) {
             'ajudar'      { $bJ.Text = if (-not $e.Disponivel) { 'INDISPONÍVEL' } else { switch ($e.Acao) { 'entrar' { 'ENTRAR NA FILA' } 'sair' { 'SAIR DA FILA' } 'continuar' { 'CONTINUAR NA FILA' } default { 'PARANDO...' } } }
                             $bJ.Enabled = $e.Disponivel -and [bool]$e.Acao }
-            'multiplayer' { $bJ.Text = 'ENTRAR NO MULTIPLAYER'; $bJ.Enabled = (-not $mpFalta) -and ($r.Opcoes.Nome -match $RegexNome) }
+            'multiplayer' { $bJ.Text = if ($mpBot) { 'TESTAR COM BOT' } else { 'ENTRAR NO MULTIPLAYER' }; $bJ.Enabled = (-not $mpFalta) -and ($r.Opcoes.Nome -match $RegexNome) }
             'componentes' { $bJ.Text = 'VOLTAR PARA JOGAR'; $bJ.Enabled = $true }
             default       { $bJ.Text = 'JOGAR'; $bJ.Enabled = $true }
         }
@@ -1542,6 +1702,7 @@ function Update-Janela($quem) {
         Update-LinhaTopo
         $bJ.BackColor = if ($bJ.Enabled) { [System.Drawing.Color]::FromArgb(30, 140, 60) } else { [System.Drawing.Color]::FromArgb(150, 150, 150) }
         $lRes.Text = Get-Resumo $r
+        if ($r.Opcoes.Modo -in 'jogar', 'multiplayer', 'ajudar' -and (Get-AvisoRequisitos)) { $lRes.Text += "`r`nAbaixo do já testado (8 GB de vídeo, 32 GB de RAM): pode ficar lento ou fechar." }
     } finally { $script:ocupado = $false }
 }
 
@@ -1549,6 +1710,7 @@ Set-NaJanela $entrada; $tNome.Text = $entrada.Nome
 $tabs.SelectedIndex = switch ($entrada.Modo) { 'ajudar' { 1 } 'multiplayer' { 2 } 'componentes' { 3 } default { 0 } }
 foreach ($c in $rS, $rX, $rPr, $rCh, $rQ, $rB, $rD, $rJ, $rDl) { $c.Add_CheckedChanged({ param($s, $e) if ($s.Checked) { Update-Janela $s } }) }
 foreach ($c in $cRT, $cFG, $cFD, $cCh, $cSom, $cMnk) { $c.Add_CheckedChanged({ param($s, $e) Update-Janela $s }) }
+foreach ($c in $rMpBot, $rMpOnl, $rBotPe, $rBotCarro, $rBotES) { $c.Add_CheckedChanged({ param($s, $e) if ($s.Checked) { Update-Janela $s } }) }
 $tNome.Add_TextChanged({ Update-Janela $tNome })
 # Primeira vez no kit (sem launcher.json): as opções começam pelo padrao da versão para jogar (uma vez só).
 function Use-PadraoKit {
@@ -1561,12 +1723,32 @@ function Use-PadraoKit {
 Use-PadraoKit   # com resposta já disponível (testes), aplica na hora
 # velocidade da câmera: grava 0,7 s depois de parar de mexer (não a cada passo do controle)
 $relSens = New-Object System.Windows.Forms.Timer; $relSens.Interval = 700
-$relSens.Add_Tick({
-    $relSens.Stop()
-    $v = $tbSens.Value * $SensPasso; $m = Set-SensMnk $v; $script:SensMexendo = $false
-    $script:SensMsg = [bool]$m
+function Show-SensGravado([double]$v, [string]$m) {
+    $script:SensMexendo = $false; $script:SensMsg = [bool]$m
     $dSens.Text = if ($m) { "Não gravei: $m." } else { "Gravado: $($v.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)). Vale na próxima vez que abrir o jogo." }
     $dSens.ForeColor = if ($m) { [System.Drawing.Color]::FromArgb(170, 60, 0) } else { [System.Drawing.Color]::FromArgb(30, 120, 50) }
+    if ($tt) { $tt.SetToolTip($dSens, $dSens.Text) }
+}
+# kit: o worker grava em segundo plano; este relógio curto recolhe a resposta (e grava o último valor se mexeram no meio)
+$relSensKit = New-Object System.Windows.Forms.Timer; $relSensKit.Interval = 300
+$relSensKit.Add_Tick({
+    $m = Receive-SensKit; if ($null -eq $m) { return }
+    $v = $script:SensPendente
+    if ($null -ne $v -and -not $m) { $script:SensPendente = $null; $m2 = Start-SensKit $v; if (-not $m2) { return }; $m = $m2 }
+    $relSensKit.Stop()
+    $vv = if ($null -ne $script:SensKitGravado) { $script:SensKitGravado } else { $tbSens.Value * $SensPasso }
+    Show-SensGravado $vv $m
+})
+$relSens.Add_Tick({
+    $relSens.Stop()
+    $v = $tbSens.Value * $SensPasso
+    if ($L.Tipo -eq 'kit') {
+        $script:SensMsg = $false; $dSens.ForeColor = $cinza; $dSens.Text = 'Gravando no kit…'
+        $m = Start-SensKit $v
+        if ($m) { Show-SensGravado $v $m } else { $relSensKit.Start() }
+        return
+    }
+    $m = Set-SensMnk $v; Show-SensGravado $v $m
 })
 $tbSens.Add_ValueChanged({
     if ($script:SensCarregando) { return }
@@ -1574,7 +1756,7 @@ $tbSens.Add_ValueChanged({
     $script:SensMexendo = $true; $relSens.Stop(); $relSens.Start()
 })
 $bTec.Add_Click({ $ini = Get-MnkIniPara $L.ExeUnico; if ($ini -and (Test-Path -LiteralPath $ini)) { $script:ProcNotepad = Start-Process notepad.exe -ArgumentList "`"$ini`"" -PassThru } })
-$bSensP.Add_Click({ $tbSens.Value = [int][Math]::Round($SensPadrao / $SensPasso) })
+$bSensP.Add_Click({ $tbSens.Value = [int][Math]::Round((Get-SensPadrao) / $SensPasso) })
 $tabs.Add_SelectedIndexChanged({ $lSt.Text = ''; if ((Get-ModoAba) -eq 'componentes' -and -not $script:Baixando) { $script:PacCache = $null }
     if ((Get-ModoAba) -eq 'jogar') { Request-OpcoesKit }   # ao abrir a aba (não em loop); a resposta chega pelo relógio
     Update-Janela $tabs })
@@ -1724,6 +1906,19 @@ function Show-Preparar {
     Update-Janela $null
 }
 
+# Aviso de requisitos antes de jogar/entrar na fila. Devolve $true se a pessoa quiser seguir. Não bloqueia.
+function Show-AvisoRequisitos([string]$texto, [string]$botao) {
+    $d = New-Object System.Windows.Forms.Form; $d.Text = 'GTA VI — antes de começar'; $d.Font = $f.Font; $d.AutoScaleMode = 'Dpi'
+    $d.ClientSize = New-Object System.Drawing.Size(520, 230); $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.StartPosition = 'CenterParent'
+    $t = New-Ctl Label $d 16 12 488 28 'Este PC está abaixo do que já testamos'; $t.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold); $t.ForeColor = [System.Drawing.Color]::FromArgb(170, 60, 0)
+    New-Ctl Label $d 16 46 488 112 $texto | Out-Null
+    $bS = New-Ctl Button $d 16 170 220 44 $botao; $bS.Font = New-Object System.Drawing.Font('Segoe UI', 10.5, [System.Drawing.FontStyle]::Bold)
+    $bC = New-Ctl Button $d 248 170 140 44 'Cancelar'
+    $bS.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }); $bC.Add_Click({ $d.Close() })
+    $d.AcceptButton = $bS; $d.CancelButton = $bC
+    $d.ShowDialog($f) -eq 'OK'
+}
+
 # Tela de entrada sem convite. Devolve 'aberto', 'convite' ou '' (agora não).
 function Show-Entrada {
     $d = New-Object System.Windows.Forms.Form; $d.Text = 'GTA VI — entrar na fila de testes'; $d.Font = $f.Font; $d.AutoScaleMode = 'Dpi'
@@ -1753,6 +1948,12 @@ function Select-PastaJogo {
 
 $bJ.Add_Click({
     if ((Get-ModoAba) -eq 'componentes') { $tabs.SelectedTab = $tJ; return }
+    # aviso de requisitos (uma vez por abertura): antes de Jogar, Multiplayer ou Entrar na fila; não bloqueia
+    $modoR = Get-ModoAba
+    if (-not $script:ReqAceito -and ($modoR -in 'jogar', 'multiplayer' -or ($modoR -eq 'ajudar' -and (Get-EstadoAjuda).Acao -eq 'entrar'))) {
+        $av = Get-AvisoRequisitos
+        if ($av) { if (-not (Show-AvisoRequisitos $av $(if ($modoR -eq 'ajudar') { 'Entrar mesmo assim' } else { 'Jogar mesmo assim' }))) { $lSt.Text = 'Nada foi aberto.'; return }; $script:ReqAceito = $true }
+    }
     $r = Resolve-Opcoes (Get-DaJanela); Save-Prefs $r.Opcoes
     if ($L.Tipo -eq 'local' -and $r.Opcoes.Modo -in 'jogar', 'multiplayer') {
         $cc = Get-Chamada $r.Opcoes; $pe = Get-Preparo $cc.Exe $cc.Build
@@ -1777,7 +1978,11 @@ $bJ.Add_Click({
         }
     }
     if ($r.Opcoes.Modo -eq 'multiplayer') {
-        $ok = [System.Windows.Forms.MessageBox]::Show("$TxtRedeMp`r`n`r`nEntrar no multiplayer como '$($r.Opcoes.Nome)'?", 'GTA VI — multiplayer usa a rede', 'YesNo', 'Warning')
+        if ($L.Tipo -eq 'local' -and $r.Opcoes.MpModo -eq 'bot') {
+            $ok = [System.Windows.Forms.MessageBox]::Show("$TxtRedeMpBot`r`n`r`nO jogo abre; quando o mundo carregar, o multiplayer de teste liga sozinho e o bot ($(Get-TextoBot $r.Opcoes.MpBot)) aparece perto de você.`r`n`r`nTestar como '$($r.Opcoes.Nome)'?", 'GTA VI — multiplayer: teste neste PC', 'YesNo', 'Question')
+        } else {
+            $ok = [System.Windows.Forms.MessageBox]::Show("$TxtRedeMp`r`n`r`nEntrar no multiplayer como '$($r.Opcoes.Nome)'?", 'GTA VI — multiplayer usa a rede', 'YesNo', 'Warning')
+        }
         if ($ok -ne 'Yes') { return }
     }
     if ($r.Opcoes.Modo -eq 'ajudar') { $script:EstadoCache = $null }   # decide com o estado mais novo

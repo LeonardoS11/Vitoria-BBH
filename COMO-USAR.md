@@ -6,7 +6,7 @@ O launcher é uma janela só para jogar, ajudar nos testes do projeto, entrar no
 
 - **Windows 11 de 64 bits** (recomendado). O Windows 10 pode não funcionar.
 - **Placa de vídeo com DirectX 12.** Para DLSS e geração de quadros, precisa de **placa NVIDIA RTX** (veja a aba Componentes opcionais).
-- **O que já foi testado:** placa de vídeo com **8 GB** e **32 GB de RAM**. Abaixo disso o jogo pode ficar muito lento ou fechar sozinho.
+- **O que já foi testado:** placa de vídeo com **8 GB** e **32 GB de RAM**. Abaixo disso o jogo pode ficar muito lento ou fechar sozinho. O launcher avisa antes de jogar ou de entrar na fila, mas deixa você tentar mesmo assim.
 - **A sua própria cópia do jogo**, instalada no seu PC. O projeto não traz nenhum arquivo do jogo. Quando o launcher ou o kit pedir a **pasta do jogo**, escolha a pasta onde está o arquivo `game_scarlett_master.exe`.
 - Espaço em disco para a pasta de trabalho do kit, onde ficam as versões baixadas, os registros e, se você quiser, os componentes opcionais. Um SSD é melhor.
 

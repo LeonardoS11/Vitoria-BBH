@@ -34,7 +34,8 @@ param(
     [ValidateSet('', '0', '1')][string]$Som = '',
     [ValidateSet('', '0', '1')][string]$Mnk = '',
     [ValidateSet('', 'estado', 'iniciar', 'pausar', 'executar')][string]$PrepararJogo = '',   # kit 20: "Preparar o jogo" (shaders + warm --used) pelo launcher
-    [ValidateSet('', 'verificar', 'aplicar')][string]$Atualizar = ''   # kit 21: o launcher verifica/aplica a versão nova do kit ao abrir
+    [ValidateSet('', 'verificar', 'aplicar')][string]$Atualizar = '',   # kit 21: o launcher verifica/aplica a versão nova do kit ao abrir
+    [string]$Sensibilidade = ''   # kit 22: grava só a linha Sensitivity no bindings do kit (o launcher usa); imprime 1 linha JSON
 )
 if (-not $Config) { $Config = Join-Path $PSScriptRoot 'config.json' }
 $arquivoParar = Join-Path $PSScriptRoot 'PARAR'
@@ -400,7 +401,7 @@ if ($JogarOpcoes) {
                 upscaling = [ordered]@{ valores = @('propria', 'cheia', 'quality', 'balanced', 'performance'); dlss_ok = $s.dlss; porque = $s.dlss_porque }
                 fg = [ordered]@{ valores = @('off', 'nvidia', 'fsr'); nvidia_ok = $s.fg_nvidia; fsr_ok = $s.fsr; porque = $(if (-not $s.fg_nvidia) { $s.fg_nvidia_porque } else { $s.fsr_porque }) }
                 fgdebug = [ordered]@{ ok = $true }; som = [ordered]@{ ok = $true }
-                mnk = [ordered]@{ ok = $s.mnk; porque = $s.mnk_porque } }
+                mnk = [ordered]@{ ok = $s.mnk; porque = $s.mnk_porque; sens = $(if ($s.mnk) { [void](Write-MnkBindings $cfg); Get-MnkSensitivity $cfg } else { $null }); sens_padrao = 0.135 } }
             # Escolhas iniciais = o que a receita da jogável já faz (mesmos nomes dos parâmetros do -Jogar).
             $ev = $jv.t.env
             $saida.padrao = [ordered]@{
@@ -415,6 +416,23 @@ if ($JogarOpcoes) {
         } catch { $saida.erro = (Limit-Texto (Clear-Texto $_.Exception.Message) 200) }
     }
     [Console]::Out.WriteLine(([pscustomobject]$saida | ConvertTo-Json -Compress -Depth 5)); exit 0
+}
+
+# Kit 22: grava só o Sensitivity do mouse e teclado no bindings do kit (o launcher chama ao mexer no deslizante).
+if ($Sensibilidade) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
+    $saida = [ordered]@{ ok = $false; porque = '' }
+    try {
+        $v = 0.0
+        if (-not [double]::TryParse($Sensibilidade, [Globalization.NumberStyles]::Float, $script:Inv, [ref]$v)) { throw 'valor inválido (use ponto decimal, ex.: 0.135)' }
+        $cc = Read-Json $Config
+        if (-not ($cc -and $cc.trabalho)) { throw 'o kit ainda não tem pasta de trabalho (abra o iniciar.cmd uma vez)' }
+        $cfg = @{ trabalho = [string]$cc.trabalho; exe_nome = [string]$cc.exe_nome }
+        if ((Test-Jogando) -or (Test-MedicaoRodando $cfg)) { throw 'o jogo está aberto: feche-o antes de mudar a sensibilidade (ele lê as teclas ao abrir)' }
+        [void](Set-MnkSensitivity $cfg $v)
+        $saida.ok = $true; $saida['sens'] = (Get-MnkSensitivity $cfg); $saida.Remove('porque')
+    } catch { $saida.porque = (Limit-Texto (Clear-Texto $_.Exception.Message) 200) }
+    [Console]::Out.WriteLine(([pscustomobject]$saida | ConvertTo-Json -Compress)); exit 0
 }
 
 if ($Jogar) {
